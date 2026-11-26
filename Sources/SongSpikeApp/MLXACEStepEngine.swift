@@ -36,6 +36,28 @@ import ACEStepCore
 /// SONGSPIKE_WITH_ACE=1), this adapter compiles to a stub that throws
 /// `notIntegrated`, so the shell, logging and measurement flow can be
 /// exercised end to end before the engine is wired in.
+/// Build 5 (review fix 8): the engine fires a progress callback for
+/// every planner token — hundreds of main-actor hops per run. Forward
+/// at most one beat per 200 ms, except stage changes and completion
+/// beats, which always go through.
+private final class ProgressThrottler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastForwarded = Date.distantPast
+    private var lastStage: String?
+
+    func shouldForward(stage: String, fraction: Double?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        if stage != lastStage || fraction == 1 || now.timeIntervalSince(lastForwarded) >= 0.2 {
+            lastForwarded = now
+            lastStage = stage
+            return true
+        }
+        return false
+    }
+}
+
 struct MLXACEStepEngine: MusicEngine {
 
     func generate(
@@ -57,6 +79,12 @@ struct MLXACEStepEngine: MusicEngine {
         // used entirely inside that task, so no engine type crosses an
         // isolation boundary.
         return try await Task.detached(priority: .userInitiated) {
+            // Build 5 (review fix 3): cap the MLX cache at 1 GiB — the
+            // value every engine measurement was taken with. Build 4
+            // set no limit, so freed weight buffers stayed resident in
+            // the cache and the real peak ran above the measured one.
+            ACEStepMemory.setCacheLimit(bytes: 1 << 30)
+
             // Explicit bundle URLs into the downloader's folders
             // (folder names = HF repo last components; see
             // ACEStepBundles' own *Name constants for the engine-side
@@ -72,7 +100,7 @@ struct MLXACEStepEngine: MusicEngine {
             // plannerBits matches the pre-quantised planner bundle for
             // the tier; the engine validates the match and throws on a
             // mismatch (ACEStepPipeline.init).
-            let pipe = try ACEStepPipeline(
+            var pipe: ACEStepPipeline? = try ACEStepPipeline(
                 bundles: bundles,
                 dtype: .bfloat16,
                 plannerBits: tier.plannerBits
@@ -86,28 +114,51 @@ struct MLXACEStepEngine: MusicEngine {
                 seed: UInt64(request.seed)
             )
             req.timestamps = false
+            // Build 5 (review fix 4): 128-frame VAE decode windows —
+            // the engine author measured −1.4 GB of decode peak for
+            // this (the decoder clamps the effective window to its
+            // 192-frame minimum given the 64-frame overlap).
+            req.vaeChunk = 128
 
-            let song = try pipe.generate(
-                req,
-                progress: { phase, done, total in
-                    progress(EngineProgress(
-                        stage: phase,
-                        fraction: total > 0 ? Double(done) / Double(total) : nil
-                    ))
-                },
-                checkpoint: {
-                    // The engine's own packages pass
-                    // Task.checkCancellation here; a detached task would
-                    // not observe the UI's cancellation, so the
-                    // checkpoint polls the shared flag instead. It runs
-                    // before every planner token, DiT step and VAE
-                    // window, and the engine rethrows its error
-                    // unchanged.
-                    if cancellation.isCancelled {
-                        throw CancellationError()
+            let throttler = ProgressThrottler()
+            let song: ACEStepSong
+            do {
+                // `generate` is wrapped in MLX's withError inside the
+                // engine (Build 5, fix 2): MLX/Metal errors return as
+                // Swift errors here instead of trapping.
+                song = try pipe!.generate(
+                    req,
+                    progress: { phase, done, total in
+                        let fraction = total > 0 ? Double(done) / Double(total) : nil
+                        guard throttler.shouldForward(stage: phase, fraction: fraction) else { return }
+                        progress(EngineProgress(stage: phase, fraction: fraction))
+                    },
+                    checkpoint: {
+                        // The engine's own packages pass
+                        // Task.checkCancellation here; a detached task would
+                        // not observe the UI's cancellation, so the
+                        // checkpoint polls the shared flag instead. It runs
+                        // before every planner token, DiT step and VAE
+                        // window, and the engine rethrows its error
+                        // unchanged. The flag also carries the Build 5
+                        // resign-active stop, so a screen lock ends the
+                        // run here, cleanly, before any background GPU
+                        // submission can fail.
+                        if cancellation.isCancelled {
+                            throw CancellationError()
+                        }
                     }
-                }
-            )
+                )
+            } catch {
+                // Build 5 (fix 3): release the pipeline, THEN clear
+                // the cache — on the error path too. Build 4 cleared
+                // only on success, and before the release.
+                pipe = nil
+                ACEStepMemory.clearCache()
+                throw error
+            }
+            pipe = nil
+            ACEStepMemory.clearCache()
 
             try WAV.write16(song.audio, channels: song.channels, sampleRate: song.sampleRate, to: outputURL)
 

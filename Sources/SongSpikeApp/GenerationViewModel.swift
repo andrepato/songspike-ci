@@ -73,13 +73,75 @@ final class GenerationViewModel: ObservableObject {
     private let downloader = ModelDownloader.shared
     private let cancellation = CancellationFlag()
     private var logger: RunLogger?
-    private var hasRunSinceLaunch = false
     private var ticker: Task<Void, Never>?
+    /// Build 5 (fix 1): the in-progress run snapshot recorder.
+    private lazy var inProgress = RunInProgressRecorder(documentsDirectory: documentsDirectory)
+    /// Build 5 (fix 8): peak footprint per stage for the current run.
+    private var stagePeakMB: [String: Double] = [:]
+    private var lastRecorderWrite = Date.distantPast
+    private var resignObserver: NSObjectProtocol?
+
+    /// True while the launch/standalone integrity scan is running —
+    /// the tier picker is disabled in this state too (fix 8).
+    var isVerifying: Bool { downloadSnapshot.isValidating }
 
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
         refreshModelsReady()
         sampleMemory()
+        // Build 5 (fix 1): log the per-app memory limit at launch —
+        // footprint + available IS the jetsam limit iOS enforces.
+        let limitMB = liveMemoryMB + availableMemoryMB
+        print(String(format: "SongSpike launch: footprint %.0f MB, available %.0f MB, per-app limit ≈ %.0f MB",
+                     liveMemoryMB, availableMemoryMB, limitMB))
+        // Build 5 (fix 1): a leftover run-inprogress.json means the
+        // previous process died mid-run (jetsam or trap — it never got
+        // to delete the file). Convert it into a "killed" run row so
+        // the crash at least leaves its last stage + footprint behind.
+        if let leftover = RunInProgressRecorder.consumeLeftover(documentsDirectory: documentsDirectory) {
+            let logger = runLogger()
+            let record = RunRecord(
+                id: 0, // replaced below via the logger's numbering
+                date: leftover.startedAt,
+                deviceModel: DeviceInfo.modelIdentifier,
+                osVersion: DeviceInfo.osVersion,
+                tier: leftover.tier,
+                caption: "(killed run — caption not recorded)",
+                seed: 7,
+                durationSeconds: leftover.durationSeconds,
+                coldOrWarm: "cold",
+                wallSeconds: leftover.updatedAt.timeIntervalSince(leftover.startedAt),
+                peakMemoryMB: leftover.stagePeakMB.values.max() ?? leftover.footprintMB,
+                thermalBefore: leftover.thermalState,
+                thermalAfter: leftover.thermalState,
+                batteryBeforePercent: nil,
+                batteryAfterPercent: nil,
+                outcome: "killed",
+                outputFileName: nil,
+                notes: "Process died mid-run (leftover run-inprogress.json). "
+                    + "Last stage \(leftover.stage), footprint \(Int(leftover.footprintMB.rounded())) MB, "
+                    + "limit ≈ \(Int(leftover.memoryLimitMB.rounded())) MB, app state \(leftover.appState).",
+                lastStage: leftover.stage,
+                stagePeakMB: leftover.stagePeakMB
+            )
+            Task {
+                var numbered = record
+                numbered.id = await logger.nextRunNumber
+                try? await logger.append(numbered)
+            }
+        }
+        // Build 5 (fix 2): if the app resigns active mid-generation
+        // (screen lock, app switch), flag the checkpoint so the run
+        // stops cleanly instead of dying on a background GPU error.
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isGenerating else { return }
+                self.cancellation.requestBackgroundStop()
+            }
+        }
         wireDownloader()
         // Re-attach to the background session and auto-resume an
         // interrupted download from the persisted state.
@@ -201,7 +263,15 @@ final class GenerationViewModel: ObservableObject {
         stageFraction = nil
         elapsedSeconds = 0
         peakMemoryMB = 0
+        stagePeakMB = [:]
         cancellation.reset()
+        // Build 5 (fix 2): keep the screen awake for the whole run —
+        // an auto-lock mid-generation was one of the crash paths.
+        UIApplication.shared.isIdleTimerDisabled = true
+        // Build 5 (fix 1): start the in-progress snapshot; it is
+        // updated per second + on stage changes and deleted when the
+        // run ends in-process. A leftover at next launch = killed.
+        inProgress.begin(tier: tier.rawValue, durationSeconds: durationSeconds, stage: "Starting")
 
         let request = GenerationRequest(
             caption: caption,
@@ -209,8 +279,9 @@ final class GenerationViewModel: ObservableObject {
             durationSeconds: durationSeconds
         )
         let tier = tier
-        let coldOrWarm = hasRunSinceLaunch ? "warm" : "cold"
-        hasRunSinceLaunch = true
+        // Build 5 (fix 8): honest labelling — the pipeline is rebuilt
+        // (and now fully released) on EVERY run, so no run is "warm".
+        let coldOrWarm = "cold"
         let thermalBefore = ProcessInfo.processInfo.thermalState
         let batteryBefore = Self.batteryPercent()
         let started = Date()
@@ -234,6 +305,14 @@ final class GenerationViewModel: ObservableObject {
                     progress: { [weak self] beat in
                         Task { @MainActor in
                             guard let self else { return }
+                            // Fix 1: a stage change is written to
+                            // the in-progress snapshot immediately.
+                            if beat.stage != self.stageLabel {
+                                self.inProgress.update(
+                                    stage: beat.stage,
+                                    footprintMB: self.liveMemoryMB,
+                                    availableMB: self.availableMemoryMB)
+                            }
                             self.stageLabel = beat.stage
                             self.stageFraction = beat.fraction
                         }
@@ -241,7 +320,12 @@ final class GenerationViewModel: ObservableObject {
                 )
             } catch is CancellationError {
                 outcome = "cancelled"
-                notes = "Cancelled from the UI."
+                // Build 5 (fix 2): say which stop it was — a resign-
+                // active stop is the screen-lock protection working,
+                // not a user cancel and not a crash.
+                notes = cancellation.isBackgroundStopRequested
+                    ? "Stopped cleanly: app resigned active (screen lock / app switch) mid-generation."
+                    : "Cancelled from the UI."
             } catch {
                 outcome = "failed"
                 notes = "\(error)"
@@ -261,8 +345,13 @@ final class GenerationViewModel: ObservableObject {
 
             ticker?.cancel()
             sampleMemory()
+            // Build 5: the run ended in-process — remove the
+            // in-progress snapshot and restore the idle timer.
+            inProgress.finish()
+            UIApplication.shared.isIdleTimerDisabled = false
             let wall = Date().timeIntervalSince(started)
             elapsedSeconds = wall
+            let lastStage = stageLabel
             stageLabel = outcome == "completed" ? "Done" : outcome.capitalized
 
             if let output {
@@ -290,7 +379,9 @@ final class GenerationViewModel: ObservableObject {
                 batteryAfterPercent: Self.batteryPercent(),
                 outcome: outcome,
                 outputFileName: output?.wavURL.lastPathComponent,
-                notes: notes
+                notes: notes,
+                lastStage: lastStage,
+                stagePeakMB: stagePeakMB
             )
             do {
                 try await logger.append(record)
@@ -332,8 +423,17 @@ final class GenerationViewModel: ObservableObject {
             let mb = MemorySampler.megabytes(footprint)
             liveMemoryMB = mb
             peakMemoryMB = max(peakMemoryMB, mb)
+            if isGenerating {
+                stagePeakMB[stageLabel] = max(stagePeakMB[stageLabel] ?? 0, mb)
+            }
         }
         availableMemoryMB = MemorySampler.megabytes(MemorySampler.availableBytes())
+        // Build 5 (fix 1): per-second in-progress snapshot writes
+        // (the ticker itself runs at 250 ms for the UI readouts).
+        if isGenerating, Date().timeIntervalSince(lastRecorderWrite) >= 1 {
+            lastRecorderWrite = Date()
+            inProgress.update(stage: stageLabel, footprintMB: liveMemoryMB, availableMB: availableMemoryMB)
+        }
     }
 
     // MARK: - Helpers

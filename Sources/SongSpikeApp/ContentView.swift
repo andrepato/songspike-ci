@@ -68,6 +68,11 @@ struct ContentView: View {
                     Text(tier.displayName).tag(tier)
                 }
             }
+            // Build 5 (fix 8): changing tier mid-run fires a repair
+            // scan that can hash gigabytes alongside the generation —
+            // and changing it mid-verify races the scan. Disabled in
+            // both states.
+            .disabled(viewModel.isGenerating || viewModel.isVerifying)
         }
     }
 
@@ -185,7 +190,7 @@ struct ContentView: View {
                 Button("Generate") {
                     viewModel.generate()
                 }
-                .disabled(!viewModel.modelsReady)
+                .disabled(!viewModel.modelsReady || viewModel.isVerifying)
             }
 
             // Live readouts — visible for the whole run, so a slow load

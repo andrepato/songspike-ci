@@ -26,9 +26,15 @@ struct RunRecord: Codable, Sendable, Identifiable {
     /// True only when generation completed — a jetsam kill ends the
     /// process, so no row is ever written for one; survival is implied
     /// by the row existing with `outcome == "completed"`.
-    var outcome: String // "completed" | "failed" | "cancelled"
+    var outcome: String // "completed" | "failed" | "cancelled" | "killed" (Build 5)
     var outputFileName: String?
     var notes: String
+    /// Build 5 (review fixes 1 + 8): the last stage the run reached
+    /// and the peak footprint per stage. Optional so Build 1–4
+    /// runs.json files still decode unchanged. For a "killed" row
+    /// these come from the leftover run-inprogress.json.
+    var lastStage: String? = nil
+    var stagePeakMB: [String: Double]? = nil
 
     var batteryDeltaPercent: Int? {
         guard let before = batteryBeforePercent, let after = batteryAfterPercent else {
@@ -84,10 +90,13 @@ actor RunLogger {
 
     // MARK: - Formatting
 
+    // Build 5: last_stage + stage_peaks appended at the END (existing
+    // on-device runs.csv files keep their Build 1–4 header line; the
+    // extra trailing fields on new rows are unambiguous in order).
     static let csvHeader =
         "run,date,device,os,tier,duration_s,cold_warm,wall_s,peak_mem_mb,"
         + "thermal_before,thermal_after,battery_before_pct,battery_after_pct,"
-        + "battery_delta_pct,outcome,output_file,seed,notes\n"
+        + "battery_delta_pct,outcome,output_file,seed,notes,last_stage,stage_peaks\n"
 
     static func csvRow(_ record: RunRecord) -> String {
         let fields: [String] = [
@@ -109,6 +118,11 @@ actor RunLogger {
             record.outputFileName ?? "",
             String(record.seed),
             record.notes,
+            record.lastStage ?? "",
+            (record.stagePeakMB ?? [:])
+                .sorted(by: { $0.key < $1.key })
+                .map { "\($0.key)=\(Int($0.value.rounded()))" }
+                .joined(separator: ";"),
         ]
         return fields.map(csvEscape).joined(separator: ",") + "\n"
     }

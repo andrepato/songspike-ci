@@ -89,6 +89,13 @@ enum MusicEngineError: Error, CustomStringConvertible {
 final class CancellationFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
+    /// Build 5 (review fix 2): set when the app resigns active (screen
+    /// lock / app switch) mid-generation. The engine checkpoint throws
+    /// on it exactly like a UI cancel, so the run stops cleanly BEFORE
+    /// iOS refuses a background GPU submission and MLX turns that into
+    /// a fatalError trap. Kept separate from `value` so the run log can
+    /// say WHY the run stopped.
+    private var backgroundValue = false
 
     func cancel() {
         lock.lock()
@@ -96,16 +103,29 @@ final class CancellationFlag: @unchecked Sendable {
         lock.unlock()
     }
 
+    func requestBackgroundStop() {
+        lock.lock()
+        backgroundValue = true
+        lock.unlock()
+    }
+
     func reset() {
         lock.lock()
         value = false
+        backgroundValue = false
         lock.unlock()
     }
 
     var isCancelled: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return value
+        return value || backgroundValue
+    }
+
+    var isBackgroundStopRequested: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return backgroundValue
     }
 }
 

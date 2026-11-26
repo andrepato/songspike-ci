@@ -15,7 +15,14 @@ public final class Snake1d: Module, UnaryLayer {
     init(_ channels: Int) { _alpha.wrappedValue = MLXArray.zeros([channels]); _beta.wrappedValue = MLXArray.zeros([channels]) }
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
         let a = exp(alpha), b = exp(beta)
-        return x + reciprocal(b + 1e-9) * pow(sin(a * x), 2)
+        // Build 5 (decode peak): materialise the sin() result so the
+        // `a * x` temporary is freed before pow() allocates its own —
+        // in the decoder's final wide stage these temporaries are the
+        // ~6.3 GB spike MEASUREMENTS.md traces. eval is numerically a
+        // no-op (same pattern as the between-block evals below).
+        let s = sin(a * x)
+        eval(s)
+        return x + reciprocal(b + 1e-9) * pow(s, 2)
     }
 }
 
@@ -66,7 +73,18 @@ public final class OobleckDecoderBlock: Module, UnaryLayer {
         _resUnit2.wrappedValue = OobleckResidualUnit(output, dilation: 3)
         _resUnit3.wrappedValue = OobleckResidualUnit(output, dilation: 9)
     }
-    public func callAsFunction(_ x: MLXArray) -> MLXArray { resUnit3(resUnit2(resUnit1(convT1(snake1(x))))) }
+    public func callAsFunction(_ x: MLXArray) -> MLXArray {
+        // Build 5 (decode peak): evaluate between the residual units,
+        // not just between blocks — the nested form keeps unit 1's
+        // Snake/conv temporaries alive while units 2 and 3 allocate
+        // theirs. Numerically a no-op, same rationale as
+        // OobleckDecoder's between-block evals.
+        var h = resUnit1(convT1(snake1(x)))
+        eval(h)
+        h = resUnit2(h)
+        eval(h)
+        return resUnit3(h)
+    }
 }
 
 public final class OobleckEncoder: Module, UnaryLayer {
@@ -121,7 +139,13 @@ public final class OobleckDecoder: Module, UnaryLayer {
             // a no-op; the V3 memory trace is the receipt.
             if Self.evalBetweenBlocks { eval(h) }
         }
-        return conv2(snake1(h))
+        // Build 5 (decode peak): evaluate inside the final stage —
+        // snake1's output is materialised (and its sin/pow temporaries
+        // freed) before conv2 allocates, instead of the whole
+        // conv2(snake1(h)) graph staying live at once.
+        let s = snake1(h)
+        eval(s)
+        return conv2(s)
     }
 }
 

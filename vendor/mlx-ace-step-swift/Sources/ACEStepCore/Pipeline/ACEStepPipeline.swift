@@ -95,36 +95,149 @@ public struct ACEStepBundles: Sendable, Equatable {
     public static let vaeFiles = ["model.safetensors", "config.json"]
 }
 
+/// Runtime knobs an app applies without importing MLX itself (SongSpike
+/// Build 5, fix 3): the MLX cache the engine was measured with was capped
+/// at 1 GiB — an uncapped cache lets freed weight buffers stay resident
+/// and pushes the decode peak past the device limit.
+public enum ACEStepMemory {
+    public static func setCacheLimit(bytes: Int) { Memory.cacheLimit = bytes }
+    public static func clearCache() { Memory.clearCache() }
+}
+
 public final class ACEStepPipeline {
-    public let model: ACEStepModel
-    public let silence: MLXArray               // [15000, 64] fp32
-    public let textEncoder: Qwen3LM
-    public let textTokenizer: BPETokenizer
-    public let planner: Planner
-    public let vae: AutoencoderOobleck
+    // BUILD 5 (stage-by-stage load/release): the four models are no
+    // longer all resident at once. Build 4 held planner + text encoder +
+    // DiT + VAE together (~9.3 GB int8) and peaked at ~16 GB in the first
+    // VAE decode window — the whole RAM of a 16 GB iPad, so iOS jetsam-
+    // killed the app mid-generation (CLAUDE-IPAD-CRASH-REVIEW-2026-11-26).
+    // Now each model is loaded just in time for its stage and released
+    // (with an MLX cache clear) before the next stage loads:
+    //   planner → release → VAE (edit/reference encode only) → release →
+    //   DiT model + text encoder → text encoder release → DiT solve →
+    //   model release → VAE decode.
+    // The public accessors below keep the old API: they load on demand
+    // and cache, so existing callers (gates, the engine package) still
+    // work — but `generate` itself only uses the throwing loaders and
+    // the release functions, never the trapping accessors.
+    private let bundlesStored: ACEStepBundles
+    private let dtypeStored: DType?
+    private let vaeDTypeStored: DType
+    private let plannerBitsStored: Int?
+    private let ditBitsStored: Int?
+    private let groupSizeStored: Int
+
+    private var _model: ACEStepModel?
+    private var _silence: MLXArray?
+    private var _textEncoder: Qwen3LM?
+    private var _textTokenizer: BPETokenizer?
+    private var _planner: Planner?
+    private var _vae: AutoencoderOobleck?
+
+    private func loadOrTrap<T>(_ body: () throws -> T) -> T {
+        do { return try body() } catch { fatalError("ACEStepPipeline on-demand load failed: \(error)") }
+    }
+    public var model: ACEStepModel { loadOrTrap { try loadModel() } }
+    public var silence: MLXArray { loadOrTrap { try loadModel(); return _silence! } }
+    public var textEncoder: Qwen3LM { loadOrTrap { try loadTextEncoder() } }
+    public var textTokenizer: BPETokenizer { loadOrTrap { try loadTextTokenizer() } }
+    public var planner: Planner { loadOrTrap { try loadPlanner() } }
+    public var vae: AutoencoderOobleck { loadOrTrap { try loadVAE() } }
     public static let sampleRate = 48000
     public static let hop = 1920
     /// The VAE encode's sampling keys: `key(seed + 1_000_000 + i)`, `i` counting encode calls in upstream's order (the source's
     /// windows first, then the reference's) — the V3b declared divergence from upstream's unseeded draw.
     public static func encodeKey(seed: UInt64, call: Int) -> MLXArray { MLXRandom.key(seed &+ 1_000_000 &+ UInt64(call)) }
 
-    /// Loads the four bundles; `dtype` nil keeps the bundles' bf16, `.float32` is the exact lane; `plannerBits` / `ditBits`
-    /// quantise the Linears at load (group `groupSize`).
+    /// Stores the four bundle locations and validates them cheaply
+    /// (file presence for every file the loaders open, plus the planner
+    /// quantisation contract) WITHOUT loading any weights — loading is
+    /// per-stage in `generate`. `dtype` nil keeps the bundles' bf16,
+    /// `.float32` is the exact lane; `plannerBits` / `ditBits` quantise
+    /// the Linears at (per-stage) load (group `groupSize`).
     public init(bundles: ACEStepBundles, dtype: DType?, vaeDType: DType = .float32, plannerBits: Int? = nil, ditBits: Int? = nil, groupSize: Int = 64) throws {
-        (model, silence) = try ACEStepModel.load(bundles.turbo, dtype: dtype)
-        if let ditBits { model.quantizeDiT(groupSize: groupSize, bits: ditBits); eval(model.parameters()) }
-        textEncoder = try Qwen3LM.load(bundles.textEncoder, dtype: dtype)
-        textTokenizer = try BPETokenizer(directory: bundles.textEncoder)
-        planner = try Planner(directory: bundles.planner, dtype: dtype)
+        bundlesStored = bundles
+        dtypeStored = dtype
+        vaeDTypeStored = vaeDType
+        plannerBitsStored = plannerBits
+        ditBitsStored = ditBits
+        groupSizeStored = groupSize
+        // Cheap existence checks, so a missing bundle still fails at
+        // init like Build 4 — just without reading ~9 GB of weights.
+        let fm = FileManager.default
+        for (dir, files) in [(bundles.turbo, ACEStepBundles.turboFiles), (bundles.planner, ACEStepBundles.qwen3Files),
+                             (bundles.textEncoder, ACEStepBundles.qwen3Files), (bundles.vae, ACEStepBundles.vaeFiles)] {
+            for file in files {
+                let path = dir.appendingPathComponent(file).path
+                guard fm.fileExists(atPath: path) else { throw ACEStepError.missingFile(path) }
+            }
+        }
+        // The planner quantisation contract, from config.json alone
+        // (the full check on the loaded model still runs in loadPlanner).
+        let plannerConfig = try ConfigIO.load(Qwen3Config.self, from: bundles.planner.appendingPathComponent("config.json"))
+        if let q = plannerConfig.quantization, let plannerBits, plannerBits != q.bits {
+            throw ACEStepError.badConfig("planner bundle \(bundles.planner.lastPathComponent) is \(q.bits)-bit; \(plannerBits)-bit was asked for")
+        }
+    }
+
+    // MARK: per-stage loaders / releases (Build 5)
+
+    @discardableResult
+    public func loadModel() throws -> ACEStepModel {
+        if let _model { return _model }
+        let (m, s) = try ACEStepModel.load(bundlesStored.turbo, dtype: dtypeStored)
+        if let ditBitsStored { m.quantizeDiT(groupSize: groupSizeStored, bits: ditBitsStored); eval(m.parameters()) }
+        _model = m; _silence = s
+        return m
+    }
+    @discardableResult
+    public func loadTextEncoder() throws -> Qwen3LM {
+        if let _textEncoder { return _textEncoder }
+        let e = try Qwen3LM.load(bundlesStored.textEncoder, dtype: dtypeStored)
+        _textEncoder = e
+        if _textTokenizer == nil { _textTokenizer = try BPETokenizer(directory: bundlesStored.textEncoder) }
+        return e
+    }
+    @discardableResult
+    public func loadTextTokenizer() throws -> BPETokenizer {
+        if let _textTokenizer { return _textTokenizer }
+        let t = try BPETokenizer(directory: bundlesStored.textEncoder)
+        _textTokenizer = t
+        return t
+    }
+    @discardableResult
+    public func loadPlanner() throws -> Planner {
+        if let _planner { return _planner }
+        let p = try Planner(directory: bundlesStored.planner, dtype: dtypeStored)
         // Quantisation at load is lazy: evaluating the quantised parameters here lets the bf16 source weights go now, not at
         // the first song — otherwise the int8 tier's resident footprint reads as bf16's until the first run (V3 validate).
-        if let q = planner.model.config.quantization {
+        if let q = p.model.config.quantization {
             // a pre-quantised bundle (the -8bit planner, V4b): already QuantizedLinear; a different tier asked for is a mismatch
-            if let plannerBits, plannerBits != q.bits { throw ACEStepError.badConfig("planner bundle \(bundles.planner.lastPathComponent) is \(q.bits)-bit; \(plannerBits)-bit was asked for") }
-        } else if let plannerBits {
-            planner.model.quantizeLayers(groupSize: groupSize, bits: plannerBits); eval(planner.model.parameters())
+            if let plannerBitsStored, plannerBitsStored != q.bits { throw ACEStepError.badConfig("planner bundle \(bundlesStored.planner.lastPathComponent) is \(q.bits)-bit; \(plannerBitsStored)-bit was asked for") }
+        } else if let plannerBitsStored {
+            p.model.quantizeLayers(groupSize: groupSizeStored, bits: plannerBitsStored); eval(p.model.parameters())
         }
-        vae = try AutoencoderOobleck.load(bundles.vae, dtype: vaeDType)
+        _planner = p
+        return p
+    }
+    @discardableResult
+    public func loadVAE() throws -> AutoencoderOobleck {
+        if let _vae { return _vae }
+        let v = try AutoencoderOobleck.load(bundlesStored.vae, dtype: vaeDTypeStored)
+        _vae = v
+        return v
+    }
+
+    public func releaseModel() { _model = nil; _silence = nil; Memory.clearCache() }
+    public func releaseTextEncoder() { _textEncoder = nil; Memory.clearCache() }
+    public func releasePlanner() { _planner = nil; Memory.clearCache() }
+    public func releaseVAE() { _vae = nil; Memory.clearCache() }
+    /// Drop every loaded model and the MLX cache — called at the end of
+    /// every `generate`, on success AND on error (Build 5, fix 3: Build 4
+    /// cleared the cache only on the success path, and before the
+    /// pipeline was released, so a failed run carried ~9 GB of cached
+    /// weight buffers into the next one).
+    public func releaseAllModels() {
+        _model = nil; _silence = nil; _textEncoder = nil; _planner = nil; _vae = nil
         Memory.clearCache()
     }
 
@@ -184,6 +297,9 @@ public final class ACEStepPipeline {
     /// `infer_refer_latent`'s non-silence branch: a loaded stereo 48 kHz clip → the 30 s reference → `[1, 750, 64]`.
     public func referenceLatents(_ audio: MLXArray, seed: UInt64, key: (Int) -> MLXArray, onWindow: ((Int, Int) throws -> Void)? = nil) throws -> MLXArray {
         let clip = AudioLoader.referenceClip(audio, seed: seed)
+        // Stage load (Build 5): loads the VAE on demand; the caller in
+        // `generateStaged` releases it after the reference stage.
+        let vae = try loadVAE()
         return try vae.encodeChunked(clip.expandedDimensions(axis: 0), key: key, onWindow: onWindow)
     }
     /// The handler's peak clamp before the splice: a decode whose |peak| > 1 is scaled to 1.
@@ -220,7 +336,25 @@ public final class ACEStepPipeline {
 
     /// `progress(phase, done, total)` with phases `plan` (CoT tokens), `codes`, `encode` (VAE encode windows), `denoise`
     /// (steps), `decode` (VAE windows); `checkpoint` runs before every token / step / window and its error is rethrown unchanged.
+    ///
+    /// BUILD 5: the whole run is wrapped in MLX's `withError`, so an
+    /// MLX/Metal error (e.g. a GPU submission refused because the app
+    /// was backgrounded) comes back as a thrown Swift error instead of
+    /// the default handler's `fatalError` trap (review fix 2). Every
+    /// model is released and the MLX cache cleared on BOTH the success
+    /// and error paths (fix 3).
     public func generate(_ r: ACEStepRequest, progress: ((String, Int, Int) -> Void)? = nil, checkpoint: (() throws -> Void)? = nil) throws -> ACEStepSong {
+        do {
+            let song = try withError { try generateStaged(r, progress: progress, checkpoint: checkpoint) }
+            releaseAllModels()
+            return song
+        } catch {
+            releaseAllModels()
+            throw error
+        }
+    }
+
+    private func generateStaged(_ r: ACEStepRequest, progress: ((String, Int, Int) -> Void)? = nil, checkpoint: (() throws -> Void)? = nil) throws -> ACEStepSong {
         var timings: [String: Double] = [:]
         let started = Date()
         var encodeCalls = 0
@@ -244,6 +378,9 @@ public final class ACEStepPipeline {
             let g = EditGeometry.make(sourceSeconds: Double(loaded.dim(0)) / Double(Self.sampleRate), kind: edit.kind)
             let padded = g.pad(loaded, sampleRate: Self.sampleRate)
             eval(padded)
+            // Stage load (Build 5): the VAE is needed for the source
+            // encode; it is released after the reference encode below.
+            let vae = try loadVAE()
             target = try vae.encodeChunked(padded.expandedDimensions(axis: 0), key: encodeKey) { done, total in
                 try checkpoint?(); progress?("encode", done, total)
             }
@@ -259,6 +396,10 @@ public final class ACEStepPipeline {
             if let t = r.timesignature { user.timesignature = String(t) }
             if let d = r.duration, d > 0 { user.duration = String(Int(d)) }
             try checkpoint?()
+            // Stage load (Build 5): planner only, released right after
+            // the plan — Build 4 kept its ~1.7–2.4 GB resident through
+            // the whole solve + decode for no reason.
+            let planner = try loadPlanner()
             planner.random = MLXRandom.RandomState(seed: r.seed)
             let p = try planner.plan(caption: r.caption, lyrics: r.lyrics, targetDuration: r.duration, userMetadata: user, settings: r.planner,
                                      progress: { phase, done, total in progress?(phase, done, total) }, checkpoint: checkpoint)
@@ -271,6 +412,7 @@ public final class ACEStepPipeline {
             if (duration ?? 0) <= 0, let d = p.metadata.duration { duration = Double(d) }
             if r.planner.useCotCaption, let c = p.metadata.caption { caption = c }
             codes = p.codes; plan = p
+            releasePlanner()
         }
         // the DiT language is the request's (upstream reads `vocal_language`), or the planner's when the request left it open
         let language: String = {
@@ -289,10 +431,17 @@ public final class ACEStepPipeline {
             references = try referenceLatents(loaded, seed: r.seed, key: encodeKey) { done, total in try checkpoint?(); progress?("encode", done, total) }
             timings["reference"] = Date().timeIntervalSince(t0)
         }
+        // Stage release (Build 5): the VAE's encode work (source and/or
+        // reference) is done; it is not needed again until decode.
+        releaseVAE()
 
         // ---- conditions + context ----
         let t0 = Date()
         try checkpoint?()
+        // Stage load (Build 5): DiT model + text encoder together —
+        // the condition encoder lives inside the DiT model.
+        _ = try loadModel()
+        _ = try loadTextEncoder()
         let metas = Self.metas(bpm: bpm, timesignature: timesig.isEmpty ? nil : timesig, keyscale: keyscale, duration: duration)
         let textIDs = textTokenizer.encode(Self.textPrompt(instruction: instruction, caption: caption, metas: metas), maxLength: 256)
         let lyricIDs = textTokenizer.encode(Self.lyricPrompt(lyrics: r.lyrics, language: language), maxLength: 2048)
@@ -330,6 +479,11 @@ public final class ACEStepPipeline {
         let cache = model.decoder.crossCache(enc)
         eval(enc, ctx); eval(cache.layers.flatMap { [$0.0, $0.1] })
         timings["conditions"] = Date().timeIntervalSince(t0)
+        // Stage release (Build 5): the text encoder's outputs (enc, the
+        // cross-attention cache, ctx) are materialised arrays now; the
+        // encoder weights are dead weight through the solve. The
+        // tokenizer stays — lyricTimestamps uses it (no weights).
+        releaseTextEncoder()
 
         // ---- the solve ----
         let t1 = Date()
@@ -353,9 +507,16 @@ public final class ACEStepPipeline {
             timings["lrc"] = Date().timeIntervalSince(t)
         }
 
+        // Stage release (Build 5): the DiT model's work (conditions,
+        // solve, LRC) is done. Releasing its ~4.5 GB of weights BEFORE
+        // the VAE loads is the single biggest peak cut — Build 4
+        // decoded with every model still resident.
+        releaseModel()
+
         // ---- the VAE, the splice, the finish ----
         let t2 = Date()
         try checkpoint?()
+        let vae = try loadVAE()
         var audio = try vae.decodeChunked(latents, chunk: r.vaeChunk) { done, total in
             try checkpoint?()
             progress?("decode", done, total)

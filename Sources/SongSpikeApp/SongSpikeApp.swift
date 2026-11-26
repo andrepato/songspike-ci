@@ -12,6 +12,18 @@ import UIKit
 final class SpikeAppDelegate: NSObject, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Build 5 (fix 1): collect MetricKit exit metrics so a future
+        // kill can be attributed (memory vs crash) from OS data.
+        #if canImport(MetricKit)
+        MetricKitReporter.shared.register()
+        #endif
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {

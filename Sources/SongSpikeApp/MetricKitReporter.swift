@@ -25,14 +25,27 @@ final class MetricKitReporter: NSObject, MXMetricManagerSubscriber, @unchecked S
 
     func didReceive(_ payloads: [MXMetricPayload]) {
         for payload in payloads {
-            append(payload.jsonRepresentation())
+            append(payload.jsonRepresentation(), to: "metrickit-payloads.jsonl")
         }
     }
 
-    private func append(_ data: Data) {
+    /// Build 7: crash diagnostics. Build 5/6 subscribed to metric
+    /// payloads only, so MetricKit's `MXCrashDiagnostic` payloads —
+    /// the OS's own account of a trap (exception type, signal, call
+    /// stack) — were discarded, one of the reasons the Build 6 crash
+    /// left no evidence. Diagnostic payloads are appended to
+    /// `Documents/metrickit-diagnostics.jsonl`, readable via the
+    /// Files app now that the plist enables file sharing.
+    func didReceive(_ payloads: [MXDiagnosticPayload]) {
+        for payload in payloads {
+            append(payload.jsonRepresentation(), to: "metrickit-diagnostics.jsonl")
+        }
+    }
+
+    private func append(_ data: Data, to fileName: String) {
         guard let documents = FileManager.default.urls(
             for: .documentDirectory, in: .userDomainMask).first else { return }
-        let url = documents.appendingPathComponent("metrickit-payloads.jsonl")
+        let url = documents.appendingPathComponent(fileName)
         lock.lock()
         defer { lock.unlock() }
         var line = data

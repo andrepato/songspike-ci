@@ -10,6 +10,17 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 modelsSection
+                if let killedRunNotes = viewModel.killedRunNotes {
+                    // Build 7: the previous run died mid-generation —
+                    // its killed row (stage reached, footprint vs
+                    // limit at death) is shown at launch, not buried
+                    // in a log file (review F-H2).
+                    Section("Previous run was killed") {
+                        Text(killedRunNotes)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
                 songSection
                 runSection
                 if viewModel.lastOutputURL != nil {
@@ -190,7 +201,10 @@ struct ContentView: View {
                 Button("Generate") {
                     viewModel.generate()
                 }
-                .disabled(!viewModel.modelsReady || viewModel.isVerifying)
+                // Build 7: also disabled while a download is active —
+                // a download/repair scan can replace files mid-load
+                // (review F-M2).
+                .disabled(!viewModel.modelsReady || viewModel.isVerifying || viewModel.isDownloading)
             }
 
             // Live readouts — visible for the whole run, so a slow load

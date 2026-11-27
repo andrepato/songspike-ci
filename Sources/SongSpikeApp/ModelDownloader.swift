@@ -427,6 +427,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
         emitSnapshot()
         Task {
+            // Build 7 (review fix 6): mark validating BEFORE the
+            // network buildPlan — Build 6 only set the flag inside
+            // validateCompletedFiles, leaving a window where Generate
+            // was enabled while the scan could still delete files.
+            self.setValidating(true)
             // Refresh the plan if the app died mid-plan; buildPlan is
             // idempotent and keeps stored per-file state. Offline is
             // fine — the persisted plan is enough to resume its files.
@@ -455,6 +460,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
         guard !isRunning else { return }
         Task {
+            // Build 7 (review fix 6): validating from the very start
+            // of the scan, including the network buildPlan window.
+            self.setValidating(true)
             try? await self.buildPlan(tier: tier)
             let invalidated = self.validateCompletedFiles(tier: tier)
             guard !invalidated.isEmpty else {
@@ -510,6 +518,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
         emitSnapshot()
         start(tier: tier)
+    }
+
+    /// Build 7: locked validating-flag setter with snapshot emit, so
+    /// callers can mark the scan active before their first await.
+    private func setValidating(_ value: Bool) {
+        lock.lock()
+        validating = value
+        lock.unlock()
+        emitSnapshot()
     }
 
     /// Validates every file the state calls complete for the tier

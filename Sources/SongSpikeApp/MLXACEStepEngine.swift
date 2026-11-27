@@ -124,8 +124,14 @@ struct MLXACEStepEngine: MusicEngine {
             let song: ACEStepSong
             do {
                 // `generate` is wrapped in MLX's withError inside the
-                // engine (Build 5, fix 2): MLX/Metal errors return as
-                // Swift errors here instead of trapping.
+                // engine. Build 7 correction (the Build 5 claim here
+                // was wrong, review F-H1): withError alone only
+                // RECORDED the error and continued on failed arrays.
+                // The engine now threads ErrorBox.check() through
+                // every checkpoint and load boundary, so the first
+                // MLX/Metal error aborts the run as a thrown Swift
+                // error — and is written to
+                // Documents/mlx-last-error.txt the moment it fires.
                 song = try pipe!.generate(
                     req,
                     progress: { phase, done, total in

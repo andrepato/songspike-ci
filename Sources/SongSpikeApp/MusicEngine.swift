@@ -45,6 +45,16 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
     }
 }
 
+/// Build 7: the mlx-swift version the vendored engine is pinned to
+/// (vendor/mlx-ace-step-swift/Package.swift pins `.exact("0.32.3")`,
+/// the version the engine was measured on). Written into launch.json
+/// and named in the killed-run notes so every measurement is
+/// attributable to an exact engine version — CI previously resolved
+/// 0.33.0 silently under a `from:` requirement (review F-M4).
+enum EngineVersions {
+    static let mlxSwift = "0.32.3"
+}
+
 /// One generation request, engine-agnostic.
 struct GenerationRequest: Sendable, Equatable {
     var caption: String
@@ -89,12 +99,14 @@ enum MusicEngineError: Error, CustomStringConvertible {
 final class CancellationFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
-    /// Build 5 (review fix 2): set when the app resigns active (screen
-    /// lock / app switch) mid-generation. The engine checkpoint throws
-    /// on it exactly like a UI cancel, so the run stops cleanly BEFORE
-    /// iOS refuses a background GPU submission and MLX turns that into
-    /// a fatalError trap. Kept separate from `value` so the run log can
-    /// say WHY the run stopped.
+    /// Build 5 (review fix 2): set when the app leaves the foreground
+    /// (screen lock / app switch) mid-generation. The engine
+    /// checkpoint throws on it exactly like a UI cancel, so the run
+    /// stops cleanly BEFORE iOS refuses a background GPU submission
+    /// and MLX turns that into a trap. Kept separate from `value` so
+    /// the run log can say WHY the run stopped. Build 7: the trigger
+    /// is didEnterBackground (with a background-task drain), not
+    /// willResignActive — Control Center no longer kills runs.
     private var backgroundValue = false
 
     func cancel() {

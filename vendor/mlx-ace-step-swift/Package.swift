@@ -45,7 +45,12 @@ let package = Package(
         .library(name: "ACEStepCore", targets: ["ACEStepCore"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift", from: "0.32.3"),
+        // Build 7: pinned EXACT — the engine was measured on 0.32.3
+        // (MEASUREMENTS.md), but `from:` let CI resolve 0.33.0 for at
+        // least one build. The vendored Package.resolved already
+        // records 0.32.3 (rev 19601207); the exact pin makes a silent
+        // re-resolve impossible.
+        .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.32.3"),
     ],
     targets: [
         .target(

@@ -104,6 +104,57 @@ public enum ACEStepMemory {
     public static func clearCache() { Memory.clearCache() }
 }
 
+/// BUILD 7: synchronous first-MLX-error recorder. The handler MLX
+/// invokes (on whatever thread raised the error) writes the first
+/// message of a run straight to `Documents/mlx-last-error.txt`, before
+/// any checkpoint gets a chance to abort the run — a swallowed-error
+/// trap can no longer take its cause with it. `beginRun` clears the
+/// file so a stale message from an earlier run is never mistaken for
+/// this run's cause.
+enum MLXErrorRecorder {
+    static let fileName = "mlx-last-error.txt"
+
+    static var fileURL: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent(fileName)
+    }
+
+    static func beginRun() {
+        State.shared.reset()
+        if let url = fileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    static func record(_ message: String) {
+        guard State.shared.claimFirst() else { return }
+        guard let url = fileURL else { return }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        try? "\(stamp) \(message)\n".write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private final class State: @unchecked Sendable {
+        static let shared = State()
+        private let lock = NSLock()
+        private var recorded = false
+
+        func reset() {
+            lock.lock()
+            recorded = false
+            lock.unlock()
+        }
+
+        /// True exactly once per run — for the first recorded error.
+        func claimFirst() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if recorded { return false }
+            recorded = true
+            return true
+        }
+    }
+}
+
 public final class ACEStepPipeline {
     // BUILD 5 (stage-by-stage load/release): the four models are no
     // longer all resident at once. Build 4 held planner + text encoder +
@@ -113,12 +164,18 @@ public final class ACEStepPipeline {
     // Now each model is loaded just in time for its stage and released
     // (with an MLX cache clear) before the next stage loads:
     //   planner → release → VAE (edit/reference encode only) → release →
-    //   DiT model + text encoder → text encoder release → DiT solve →
+    //   text encoder → text encoder release → DiT model → DiT solve →
     //   model release → VAE decode.
+    // (Build 7 reordered the middle: Build 5/6 loaded DiT + text
+    // encoder together; the encoder now loads alone, its embeddings
+    // are evaluated, and it is released BEFORE the DiT loads.)
     // The public accessors below keep the old API: they load on demand
     // and cache, so existing callers (gates, the engine package) still
-    // work — but `generate` itself only uses the throwing loaders and
-    // the release functions, never the trapping accessors.
+    // work. `generateStaged` drives the throwing loaders and releases
+    // directly; the shared helpers (`textHidden`, `lyricEmbed`,
+    // `conditions`, `context`, `lyricTimestamps`) still go through the
+    // accessors, but on the text-to-music path only while the model
+    // they name is loaded (cache hits) — see review F-L3.
     private let bundlesStored: ACEStepBundles
     private let dtypeStored: DType?
     private let vaeDTypeStored: DType
@@ -343,9 +400,36 @@ public final class ACEStepPipeline {
     /// the default handler's `fatalError` trap (review fix 2). Every
     /// model is released and the MLX cache cleared on BOTH the success
     /// and error paths (fix 3).
+    ///
+    /// BUILD 7 (fail fast, keep the message): Build 5's `withError`
+    /// only RECORDED the first MLX error and let the run continue on
+    /// failed arrays until a message-less Swift trap (force unwrap /
+    /// precondition) killed it — the 2026-11-27 full review's cause #1
+    /// for "dies seconds after Generate". Now:
+    ///   - the `ErrorBox` is threaded into every checkpoint (planner
+    ///     tokens, DiT steps, VAE windows) and checked explicitly after
+    ///     every model load, after the planner's phases and before the
+    ///     NaN check, so the first MLX error aborts the run as a thrown
+    ///     Swift error naming the real cause;
+    ///   - a `withErrorHandler` around the whole run writes the FIRST
+    ///     MLX message synchronously to `Documents/mlx-last-error.txt`
+    ///     the moment MLX reports it — so even if a trap still fires
+    ///     before the next checkpoint, the cause is on disk for the
+    ///     next launch (and, with Build 7's file sharing, readable in
+    ///     the Files app).
     public func generate(_ r: ACEStepRequest, progress: ((String, Int, Int) -> Void)? = nil, checkpoint: (() throws -> Void)? = nil) throws -> ACEStepSong {
+        MLXErrorRecorder.beginRun()
         do {
-            let song = try withError { try generateStaged(r, progress: progress, checkpoint: checkpoint) }
+            let song = try withErrorHandler({ message in
+                MLXErrorRecorder.record(message)
+            }, {
+                try withError { box in
+                    try generateStaged(r, progress: progress, checkpoint: {
+                        try box.check()
+                        try checkpoint?()
+                    }, errorCheck: { try box.check() })
+                }
+            })
             releaseAllModels()
             return song
         } catch {
@@ -354,7 +438,7 @@ public final class ACEStepPipeline {
         }
     }
 
-    private func generateStaged(_ r: ACEStepRequest, progress: ((String, Int, Int) -> Void)? = nil, checkpoint: (() throws -> Void)? = nil) throws -> ACEStepSong {
+    private func generateStaged(_ r: ACEStepRequest, progress: ((String, Int, Int) -> Void)? = nil, checkpoint: (() throws -> Void)? = nil, errorCheck: (() throws -> Void)? = nil) throws -> ACEStepSong {
         var timings: [String: Double] = [:]
         let started = Date()
         var encodeCalls = 0
@@ -378,9 +462,11 @@ public final class ACEStepPipeline {
             let g = EditGeometry.make(sourceSeconds: Double(loaded.dim(0)) / Double(Self.sampleRate), kind: edit.kind)
             let padded = g.pad(loaded, sampleRate: Self.sampleRate)
             eval(padded)
+            progress?("load-vae", 0, 1)
             // Stage load (Build 5): the VAE is needed for the source
             // encode; it is released after the reference encode below.
             let vae = try loadVAE()
+            try errorCheck?()
             target = try vae.encodeChunked(padded.expandedDimensions(axis: 0), key: encodeKey) { done, total in
                 try checkpoint?(); progress?("encode", done, total)
             }
@@ -396,13 +482,25 @@ public final class ACEStepPipeline {
             if let t = r.timesignature { user.timesignature = String(t) }
             if let d = r.duration, d > 0 { user.duration = String(Int(d)) }
             try checkpoint?()
+            // BUILD 7: label the load boundary — Build 6's killed row
+            // could not distinguish "died loading the planner" from
+            // "died writing codes" because the loads emitted no beats.
+            progress?("load-planner", 0, 1)
             // Stage load (Build 5): planner only, released right after
             // the plan — Build 4 kept its ~1.7–2.4 GB resident through
             // the whole solve + decode for no reason.
             let planner = try loadPlanner()
+            // BUILD 7: fail fast on a load-time MLX error instead of
+            // prefilling on failed arrays.
+            try errorCheck?()
             planner.random = MLXRandom.RandomState(seed: r.seed)
             let p = try planner.plan(caption: r.caption, lyrics: r.lyrics, targetDuration: r.duration, userMetadata: user, settings: r.planner,
                                      progress: { phase, done, total in progress?(phase, done, total) }, checkpoint: checkpoint)
+            // BUILD 7: the plan's prefills are the run's first GPU
+            // work (and first on-device JIT compiles) — check for a
+            // recorded MLX error before trusting the codes.
+            try errorCheck?()
+            progress?("planner-done", 1, 1)
             timings["lm_phase1"] = p.phase1Seconds; timings["lm_phase2"] = p.phase2Seconds
             guard !p.codes.isEmpty else { throw ACEStepError.generation("the planner wrote no audio codes") }
             // `_update_metadata_from_lm` + `use_cot_caption`
@@ -438,16 +536,41 @@ public final class ACEStepPipeline {
         // ---- conditions + context ----
         let t0 = Date()
         try checkpoint?()
-        // Stage load (Build 5): DiT model + text encoder together —
-        // the condition encoder lives inside the DiT model.
-        _ = try loadModel()
+        // BUILD 7 (peak cut, review fix 4): the text encoder loads
+        // FIRST and ALONE. Build 5/6 loaded it together with the DiT
+        // and held both through conditions — the run's peak stage at
+        // ~6.2–6.6 GB. The encoder's only products are `textHidden`
+        // and `lyricEmbed`; both are computed and EVALUATED here, the
+        // encoder is released, and only then does the DiT load
+        // (≈ −1.1 GB at the peak). The tokenizer stays loaded (no
+        // weights) — lyricTimestamps uses it after the solve.
+        // Caveat: the cover path below calls `textHidden` again via
+        // the on-demand accessor, which reloads the encoder while the
+        // DiT is resident (the old co-residency, cover only — the app
+        // never takes that path).
+        progress?("load-text-encoder", 0, 1)
         _ = try loadTextEncoder()
+        try errorCheck?()
         let metas = Self.metas(bpm: bpm, timesignature: timesig.isEmpty ? nil : timesig, keyscale: keyscale, duration: duration)
         let textIDs = textTokenizer.encode(Self.textPrompt(instruction: instruction, caption: caption, metas: metas), maxLength: 256)
         let lyricIDs = textTokenizer.encode(Self.lyricPrompt(lyrics: r.lyrics, language: language), maxLength: 2048)
         let lyric = lyricEmbed(lyricIDs)
-        let (enc, _) = conditions(textHidden: textHidden(textIDs), lyricEmbed: lyric, references: references)
+        let hidden = textHidden(textIDs)
+        eval(hidden, lyric)
+        try errorCheck?()
+        releaseTextEncoder()
+        progress?("load-dit", 0, 1)
+        _ = try loadModel()
+        try errorCheck?()
         var frames: Int
+        var latents: MLXArray
+        var stamps: LyricTimestamps? = nil
+        // BUILD 7: the DiT-stage locals (enc, the cross-attention
+        // cache ≈0.23 GB, ctx, noise) are scoped to this block so
+        // they die BEFORE the VAE loads, instead of adding ~0.25 GB
+        // to the decode stage (review F-M3).
+        do {
+        let (enc, _) = conditions(textHidden: hidden, lyricEmbed: lyric, references: references)
         var ctx: MLXArray
         var repaintPlan: RepaintPlan? = nil
         var coverSwitch: CoverSwitch? = nil
@@ -478,26 +601,30 @@ public final class ACEStepPipeline {
         }
         let cache = model.decoder.crossCache(enc)
         eval(enc, ctx); eval(cache.layers.flatMap { [$0.0, $0.1] })
+        try errorCheck?()
         timings["conditions"] = Date().timeIntervalSince(t0)
-        // Stage release (Build 5): the text encoder's outputs (enc, the
-        // cross-attention cache, ctx) are materialised arrays now; the
-        // encoder weights are dead weight through the solve. The
-        // tokenizer stays — lyricTimestamps uses it (no weights).
-        releaseTextEncoder()
 
         // ---- the solve ----
         let t1 = Date()
+        // BUILD 7 (lifecycle): checkpoint BEFORE the first DiT step's
+        // GPU work, not only after each step — a stop that lands
+        // during step 1 is now seen before the step, and any MLX
+        // error recorded during conditions aborts here.
+        try checkpoint?()
         let noise = DiffusionSampler.noise(seed: r.seed, frames: frames, channels: model.config.audio_acoustic_hidden_dim)
-        let latents = try DiffusionSampler.solve(decoder: model.decoder, cache: cache, context: ctx, noise: noise, settings: r.sampler,
+        latents = try DiffusionSampler.solve(decoder: model.decoder, cache: cache, context: ctx, noise: noise, settings: r.sampler,
                                                  repaint: repaintPlan, cover: coverSwitch) { done, total in
             try checkpoint?()
             progress?("denoise", done, total)
         }
         timings["diffusion"] = Date().timeIntervalSince(t1)
+        // BUILD 7: check for a recorded MLX error BEFORE the NaN
+        // check's `.item()` — on a failed array that read is itself a
+        // message-less trap site (review T2).
+        try errorCheck?()
         guard !isNaN(latents).any().item(Bool.self) else { throw ACEStepError.generation("the diffusion produced NaN latents") }
 
         // ---- LRC (the first conditions' cache and context, as the handler hands them to get_lyric_timestamp) ----
-        var stamps: LyricTimestamps? = nil
         if r.timestamps {
             let t = Date()
             try checkpoint?()
@@ -506,6 +633,8 @@ public final class ACEStepPipeline {
                                      steps: r.sampler.steps, noise: MLXRandom.normal(latents.shape, key: MLXRandom.key(r.lrcSeed)))
             timings["lrc"] = Date().timeIntervalSince(t)
         }
+        } // end DiT-stage scope (enc / cache / ctx / noise die here)
+        progress?("dit-done", 1, 1)
 
         // Stage release (Build 5): the DiT model's work (conditions,
         // solve, LRC) is done. Releasing its ~4.5 GB of weights BEFORE
@@ -516,11 +645,17 @@ public final class ACEStepPipeline {
         // ---- the VAE, the splice, the finish ----
         let t2 = Date()
         try checkpoint?()
+        progress?("load-vae", 0, 1)
         let vae = try loadVAE()
+        try errorCheck?()
         var audio = try vae.decodeChunked(latents, chunk: r.vaeChunk) { done, total in
             try checkpoint?()
             progress?("decode", done, total)
         }[0]
+        // BUILD 7: a decode-window MLX error must surface as this
+        // run's error, not as garbage audio or a trap in the splice.
+        try errorCheck?()
+        progress?("vae-done", 1, 1)
         audio = Self.clampPeak(audio)
         if let geometry, let source, !geometry.isCover, r.repaint.injectionRatio > 0 || r.repaint.crossfadeFrames > 0 || r.repaint.waveformCrossfadeSeconds > 0 {
             // `do_wav_splice` = repaint_mode != "aggressive"

@@ -66,6 +66,10 @@ final class GenerationViewModel: ObservableObject {
     @Published private(set) var lastMetadataSummary: String?
     @Published private(set) var lastMeasurementRow: String?
     @Published var errorMessage: String?
+    /// Build 7: the previous run's "killed" row, surfaced at launch.
+    /// Build 5/6 wrote the row to runs.csv/json but never showed it —
+    /// a crashed run was invisible in the UI (review F-H2).
+    @Published private(set) var killedRunNotes: String?
 
     let durationChoices = [30, 60, 180]
 
@@ -80,6 +84,9 @@ final class GenerationViewModel: ObservableObject {
     private var stagePeakMB: [String: Double] = [:]
     private var lastRecorderWrite = Date.distantPast
     private var resignObserver: NSObjectProtocol?
+    /// Build 7 (lifecycle): the background-task assertion held while a
+    /// background stop drains the in-flight GPU command buffer.
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     /// True while the launch/standalone integrity scan is running —
     /// the tier picker is disabled in this state too (fix 8).
@@ -94,6 +101,13 @@ final class GenerationViewModel: ObservableObject {
         let limitMB = liveMemoryMB + availableMemoryMB
         print(String(format: "SongSpike launch: footprint %.0f MB, available %.0f MB, per-app limit ≈ %.0f MB",
                      liveMemoryMB, availableMemoryMB, limitMB))
+        // Build 7: the same line persisted to Documents/launch.json —
+        // print() goes nowhere on a TestFlight install, and the
+        // effective limit under the increased-memory entitlement was
+        // the central UNVERIFIED number of the Build 6 crash review.
+        Self.writeLaunchBreadcrumb(
+            documentsDirectory: documentsDirectory,
+            footprintMB: liveMemoryMB, availableMB: availableMemoryMB, limitMB: limitMB)
         // Build 5 (fix 1): a leftover run-inprogress.json means the
         // previous process died mid-run (jetsam or trap — it never got
         // to delete the file). Convert it into a "killed" run row so
@@ -120,7 +134,8 @@ final class GenerationViewModel: ObservableObject {
                 outputFileName: nil,
                 notes: "Process died mid-run (leftover run-inprogress.json). "
                     + "Last stage \(leftover.stage), footprint \(Int(leftover.footprintMB.rounded())) MB, "
-                    + "limit ≈ \(Int(leftover.memoryLimitMB.rounded())) MB, app state \(leftover.appState).",
+                    + "limit ≈ \(Int(leftover.memoryLimitMB.rounded())) MB, app state \(leftover.appState). "
+                    + "mlx-swift \(EngineVersions.mlxSwift).",
                 lastStage: leftover.stage,
                 stagePeakMB: leftover.stagePeakMB
             )
@@ -128,17 +143,33 @@ final class GenerationViewModel: ObservableObject {
                 var numbered = record
                 numbered.id = await logger.nextRunNumber
                 try? await logger.append(numbered)
+                // Build 7: surface the killed row IN THE UI at
+                // launch, prominently — stage reached + when + the
+                // footprint/limit at death (review F-H2). Build 5/6
+                // wrote the row to disk only, where file sharing
+                // being off made it unreachable.
+                self.killedRunNotes = numbered.notes
+                self.lastMeasurementRow = RunLogger.measurementRow(numbered)
             }
         }
-        // Build 5 (fix 2): if the app resigns active mid-generation
-        // (screen lock, app switch), flag the checkpoint so the run
-        // stops cleanly instead of dying on a background GPU error.
+        // Build 7 (lifecycle, review fix 5): stop on ENTERING THE
+        // BACKGROUND, not on resign-active. Build 5/6 stopped on
+        // willResignActive, which also fires for Control Center /
+        // Notification Center / a Stage Manager focus change —
+        // throwing away healthy runs — while a true backgrounding
+        // raced the in-flight GPU command buffer. Now: on
+        // didEnterBackground, hold a background-task assertion so
+        // the engine can drain to its next checkpoint, then flag the
+        // checkpoint so the run stops cleanly instead of dying on a
+        // background GPU error. (Screen lock still stops the run:
+        // lock → didEnterBackground.)
         resignObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.willResignActiveNotification,
+            forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isGenerating else { return }
+                self.beginBackgroundDrain()
                 self.cancellation.requestBackgroundStop()
             }
         }
@@ -242,6 +273,15 @@ final class GenerationViewModel: ObservableObject {
 
     func generate() {
         guard !isGenerating else { return }
+        // Build 7 (review fix 6): never start a load while the
+        // downloader is active or a validation/repair scan is running
+        // — a scan can delete/replace the very files being loaded
+        // (the Build 6 repair-scan race, F-M2). The button is also
+        // disabled in these states; this guard is the backstop.
+        guard !downloadSnapshot.isActive, !downloadSnapshot.isValidating else {
+            errorMessage = "Wait for the model download / verification to finish before generating."
+            return
+        }
         guard modelsReady else {
             errorMessage = "Model bundles for the \(tier.rawValue) tier are not downloaded yet."
             return
@@ -271,6 +311,11 @@ final class GenerationViewModel: ObservableObject {
         // Build 5 (fix 1): start the in-progress snapshot; it is
         // updated per second + on stage changes and deleted when the
         // run ends in-process. A leftover at next launch = killed.
+        // Build 7: the snapshot's begin values ARE the pre-generation
+        // memory breadcrumb (footprint + available + limit, persisted
+        // in Documents) — and the limit is also kept for the run row.
+        sampleMemory()
+        let limitAtStartMB = liveMemoryMB + availableMemoryMB
         inProgress.begin(tier: tier.rawValue, durationSeconds: durationSeconds, stage: "Starting")
 
         let request = GenerationRequest(
@@ -320,11 +365,12 @@ final class GenerationViewModel: ObservableObject {
                 )
             } catch is CancellationError {
                 outcome = "cancelled"
-                // Build 5 (fix 2): say which stop it was — a resign-
-                // active stop is the screen-lock protection working,
-                // not a user cancel and not a crash.
+                // Build 5 (fix 2): say which stop it was — a
+                // background stop is the screen-lock protection
+                // working, not a user cancel and not a crash.
+                // Build 7: the trigger is didEnterBackground now.
                 notes = cancellation.isBackgroundStopRequested
-                    ? "Stopped cleanly: app resigned active (screen lock / app switch) mid-generation."
+                    ? "Stopped cleanly: app entered background (screen lock / app switch) mid-generation."
                     : "Cancelled from the UI."
             } catch {
                 outcome = "failed"
@@ -348,7 +394,13 @@ final class GenerationViewModel: ObservableObject {
             // Build 5: the run ended in-process — remove the
             // in-progress snapshot and restore the idle timer.
             inProgress.finish()
+            self.endBackgroundDrain()
             UIApplication.shared.isIdleTimerDisabled = false
+            // Build 7: every run row names the effective per-app
+            // limit measured at its start and the pinned engine
+            // version (unless the row already carries richer notes).
+            let limitNote = "Per-app limit ≈ \(Int(limitAtStartMB.rounded())) MB at run start; mlx-swift \(EngineVersions.mlxSwift)."
+            notes = notes.isEmpty ? limitNote : "\(notes) \(limitNote)"
             let wall = Date().timeIntervalSince(started)
             elapsedSeconds = wall
             let lastStage = stageLabel
@@ -402,6 +454,54 @@ final class GenerationViewModel: ObservableObject {
     func copyMeasurementRow() {
         guard let row = lastMeasurementRow else { return }
         UIPasteboard.general.string = row
+    }
+
+    // MARK: - Launch breadcrumb + background drain (Build 7)
+
+    /// Build 7: persist the launch memory breadcrumb to
+    /// `Documents/launch.json` (footprint / available / effective
+    /// per-app limit, device, OS, build, pinned mlx-swift version).
+    /// Overwritten at every launch; readable in the Files app.
+    private static func writeLaunchBreadcrumb(
+        documentsDirectory: URL, footprintMB: Double, availableMB: Double, limitMB: Double
+    ) {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let fields: [String: Any] = [
+            "launchedAt": ISO8601DateFormatter().string(from: Date()),
+            "deviceModel": DeviceInfo.modelIdentifier,
+            "osVersion": DeviceInfo.osVersion,
+            "build": build,
+            "footprintMB": footprintMB,
+            "availableMB": availableMB,
+            "perAppLimitMB": limitMB,
+            "mlxSwiftVersion": EngineVersions.mlxSwift,
+        ]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: fields, options: [.prettyPrinted, .sortedKeys]) else { return }
+        try? data.write(
+            to: documentsDirectory.appendingPathComponent("launch.json"),
+            options: [.atomic])
+    }
+
+    /// Hold a background-task assertion while a background stop
+    /// drains: the engine reaches its next checkpoint (per-token /
+    /// per-step / per-window) and throws there, instead of iOS
+    /// suspending the process mid-command-buffer.
+    private func beginBackgroundDrain() {
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "SongSpike generation drain"
+        ) { [weak self] in
+            Task { @MainActor in
+                self?.endBackgroundDrain()
+            }
+        }
+    }
+
+    private func endBackgroundDrain() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
     }
 
     // MARK: - Ticker / sampling

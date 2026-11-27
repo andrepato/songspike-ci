@@ -163,6 +163,11 @@ public enum DiffusionSampler {
         var switched = false
         // `injection_cutoff = round(repaint_injection_ratio * num_steps)` — Python's round, half to even
         let injectionCutoff = repaint.map { Int(($0.injectionRatio * Double(schedule.count)).rounded(.toNearestOrEven)) } ?? 0
+        // BUILD 7 (lifecycle): fire the step callback once BEFORE the
+        // first step's GPU work — the pipeline's callback runs its
+        // checkpoint there, so a cancellation / recorded MLX error is
+        // honoured before step 1, not only after it (review F-M1).
+        try onStep?(0, schedule.count)
         for (i, t) in schedule.enumerated() {
             if let cover, i >= cover.atStep, !switched { switched = true; cache = cover.cache; context = cover.context }
             let tArr = MLXArray(Array(repeating: Float(t), count: b)).asType(x.dtype)

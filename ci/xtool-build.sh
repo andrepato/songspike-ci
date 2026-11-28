@@ -36,14 +36,39 @@ mkdir -p "$LOG_DIR"
 note() { echo "[xtool-build] $*"; }
 fail() { note "ERROR: $*"; exit 1; }
 
-# Directories xtool/SwiftBuild may read resource bundles from:
-# the *-iphoneos products dirs under .build, plus any explicit
-# override.
+# Directories xtool/SwiftPM may read resource bundles from.
+# Learned on the first Mac run (Build 9, run 46174421910): xtool
+# drives SwiftPM's NATIVE build system, whose products live in
+# .build/<triple>/<config> (e.g. .build/arm64-apple-ios/release) —
+# no *-iphoneos dir ever exists there, so the original
+# SwiftBuild-layout find returned nothing and no stub landed.
+# Discovery is therefore layered:
+#   1. explicit override (XTOOL_PRODUCTS_DIR);
+#   2. SwiftBuild layout: *-iphoneos dirs under .build;
+#   3. native layout: .build/*-apple-ios*/<config> dirs that exist;
+#   4. evidence: the parent of every real *.bundle this build
+#      already produced under .build is a products dir by
+#      definition — stub next to the real bundles;
+#   5. the two canonical candidate products dirs even if absent
+#      (stub_bundle creates them; harmless if unused).
 products_dirs() {
-    if [ -n "${XTOOL_PRODUCTS_DIR:-}" ]; then
-        echo "$XTOOL_PRODUCTS_DIR" | tr ':' '\n'
-    fi
-    find .build -type d -name "*-iphoneos" 2>/dev/null
+    {
+        if [ -n "${XTOOL_PRODUCTS_DIR:-}" ]; then
+            echo "$XTOOL_PRODUCTS_DIR" | tr ':' '\n'
+        fi
+        find .build -type d -name "*-iphoneos" 2>/dev/null
+        for d in .build/*-apple-ios/release .build/*-apple-ios/debug \
+                 .build/*-apple-ios-simulator/release \
+                 .build/*-apple-ios-simulator/debug; do
+            [ -d "$d" ] && echo "$d"
+        done
+        find .build -type d -name "*.bundle" \
+            -not -path "./.build/checkouts/*" \
+            -not -path "./.build/repositories/*" 2>/dev/null \
+            | sed -e 's|/[^/]*\.bundle$||'
+        echo ".build/arm64-apple-ios/release"
+        echo ".build/out/Products/Release-iphoneos"
+    } | sort -u
 }
 
 # Create a placeholder for bundle $1 in every products dir where
@@ -114,6 +139,10 @@ while :; do
     name="$(missing_bundle "$log")"
     [ -n "$name" ] || fail "xtool failed (exit $rc) — not a missing-bundle error; see $log"
     if grep -qxF "$name" "$SEEN_FILE"; then
+        note "diagnostics: .build tree (depth 3):"
+        find .build -maxdepth 3 -type d 2>/dev/null | head -60 >&2
+        note "diagnostics: real bundle parents under .build:"
+        find .build -type d -name "*.bundle" -not -path "./.build/checkouts/*" 2>/dev/null | head -20 >&2
         fail "xtool still cannot open $name after stubbing (products dirs: $(products_dirs | tr '\n' ' ')) — set XTOOL_PRODUCTS_DIR to the real products dir"
     fi
     [ "$attempt" -lt "$MAX_ATTEMPTS" ] || fail "gave up after $attempt attempts (last missing: $name)"
@@ -131,14 +160,27 @@ EOF
     attempt=$((attempt + 1))
 done
 
-# Remove any placeholder bundles from the fabricated app output —
-# a placeholder must never ship.
-if [ -d xtool ]; then
-    find xtool -type f -name "$MARKER" | while IFS= read -r marker_file; do
-        rm -rf "$(dirname "$marker_file")"
+# Remove placeholders again — a placeholder must never ship, and
+# a marker must not ride inside a real bundle either. A bundle
+# dir holding ONLY the marker is removed whole; a real bundle
+# that grew around a stub loses just the marker file. Applied to
+# the fabricated app output and to the build products (the
+# assemble step copies bundles out of the products dir).
+clean_placeholders() {
+    local root="$1" marker_file dir
+    [ -d "$root" ] || return 0
+    find "$root" -type f -name "$MARKER" 2>/dev/null | while IFS= read -r marker_file; do
+        dir="$(dirname "$marker_file")"
+        if [ "$(find "$dir" -type f | wc -l | tr -d ' ')" = "1" ]; then
+            rm -rf "$dir"
+        else
+            rm -f "$marker_file"
+        fi
     done
-    if find xtool -type f -name "$MARKER" | grep -q .; then
-        fail "placeholder bundles remain in xtool/ output"
-    fi
+}
+clean_placeholders xtool
+clean_placeholders .build
+if [ -d xtool ] && find xtool -type f -name "$MARKER" | grep -q .; then
+    fail "placeholder bundles remain in xtool/ output"
 fi
 note "done; $(wc -l < "$SEEN_FILE" | tr -d ' ') bundle name(s) needed stubs"

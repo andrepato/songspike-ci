@@ -53,7 +53,7 @@ jobs:
           SONGSPIKE_WITH_ACE: "1"
         run: |
           set -euo pipefail
-          xtool dev build -c release
+          bash ci/xtool-build.sh -c release
           ls -la xtool/
           test -d xtool/SongSpikeApp.app
 

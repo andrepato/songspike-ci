@@ -45,15 +45,11 @@ if withACE {
             traits: ["FoundationModelsIntegration"]))
     packageDependencies.append(
         .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.5"))
-    // Build 9 CI fix: swift-transformers allows swift-crypto <5.0.0,
-    // so resolution picked 4.x — whose CXKCPShims target is
-    // platform-conditional (never built for iOS) yet still gets a
-    // planned PrivacyInfo resource bundle, and xtool hard-fails
-    // opening the missing swift-crypto_CXKCPShims.bundle after
-    // linking (CI run 46171213903). The 3.x line has no CXKCPShims
-    // target; pin resolution to it.
-    packageDependencies.append(
-        .package(url: "https://github.com/apple/swift-crypto.git", .upToNextMajor(from: "3.0.0")))
+    // NOTE (Build 9): swift-crypto arrives transitively via
+    // swift-transformers' Hub target. Its platform-conditional
+    // shim targets make xtool's app fabrication fail on planned-
+    // but-unbuilt resource bundles; ci/xtool-build.sh handles that
+    // generically, so no version pin is wanted here.
     appDependencies.append(contentsOf: [
         .product(name: "MLXLLM", package: "mlx-swift-lm"),
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),

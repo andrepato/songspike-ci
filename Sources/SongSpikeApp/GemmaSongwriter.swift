@@ -12,6 +12,25 @@ import Tokenizers
 /// `userMessage` verbatim for the preflight refusal (a plain,
 /// actionable sentence), and the generic writing-failure sentence
 /// for everything else — never a raw engine error, never a crash.
+/// Thread-safe peak-footprint sampler for the writing run
+/// (sampled from the streaming loop; read once at the end).
+final class PeakSampler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var peak: Double = MemorySampler.megabytes(MemorySampler.footprintBytes() ?? 0)
+
+    func sample() {
+        guard let bytes = MemorySampler.footprintBytes() else { return }
+        let mb = MemorySampler.megabytes(bytes)
+        lock.withLock {
+            peak = max(peak, mb)
+        }
+    }
+
+    var peakMB: Double {
+        lock.withLock { peak }
+    }
+}
+
 enum GemmaWriterError: Error, CustomStringConvertible {
     case notDownloaded
     case notEnoughMemory(neededMB: Int, availableMB: Int)
@@ -131,20 +150,16 @@ final class GemmaSongwriter: @unchecked Sendable {
                 availableMB: Int(available / 1_000_000))
         }
 
-        lock.lock()
-        tapCount += 1
-        let variation = tapCount
-        lock.unlock()
+        let variation = lock.withLock {
+            tapCount += 1
+            return tapCount
+        }
         let temperature: Float = [0.85, 0.95, 1.0][variation % 3]
         let prompt = GemmaPersona.prompt(variation: variation)
 
         let started = Date()
-        var peakMB = MemorySampler.megabytes(MemorySampler.footprintBytes() ?? 0)
-        func samplePeak() {
-            if let bytes = MemorySampler.footprintBytes() {
-                peakMB = max(peakMB, MemorySampler.megabytes(bytes))
-            }
-        }
+        let sampler = PeakSampler()
+        let samplePeak: @Sendable () -> Void = { sampler.sample() }
 
         do {
             let song = try await Self.generate(
@@ -158,7 +173,7 @@ final class GemmaSongwriter: @unchecked Sendable {
                 documentsDirectory: documentsDirectory,
                 promptLength: prompt.count,
                 wallSeconds: Date().timeIntervalSince(started),
-                peakMemoryMB: peakMB,
+                peakMemoryMB: sampler.peakMB,
                 outcome: "completed",
                 title: song.title)
             return song
@@ -169,7 +184,7 @@ final class GemmaSongwriter: @unchecked Sendable {
                 documentsDirectory: documentsDirectory,
                 promptLength: prompt.count,
                 wallSeconds: Date().timeIntervalSince(started),
-                peakMemoryMB: peakMB,
+                peakMemoryMB: sampler.peakMB,
                 outcome: outcome,
                 title: nil)
             throw error
@@ -250,15 +265,21 @@ final class GemmaSongwriter: @unchecked Sendable {
     private static func withLoadedModel<T>(
         _ body: (ModelContainer) async throws -> T
     ) async throws -> T {
-        let container: ModelContainer
+        let container = try await loadContainer()
+        return try await body(container)
+    }
+
+    /// Deliberately NON-generic: the #huggingFaceTokenizerLoader
+    /// macro expands to type declarations that cannot be nested in
+    /// a generic context (CI error, first Build 9 attempt).
+    private static func loadContainer() async throws -> ModelContainer {
         do {
-            container = try await LLMModelFactory.shared.loadContainer(
+            return try await LLMModelFactory.shared.loadContainer(
                 from: GemmaBundle.directory,
                 using: #huggingFaceTokenizerLoader())
         } catch {
             throw GemmaWriterError.writingFailed("load: \(error)")
         }
-        return try await body(container)
     }
     #else
     private static func generate(

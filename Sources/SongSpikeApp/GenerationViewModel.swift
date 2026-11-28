@@ -50,6 +50,17 @@ final class GenerationViewModel: ObservableObject {
     /// re-downloads just that file.
     @Published private(set) var corruptFileName: String?
 
+    // Build 9: Gemma one-button creation state.
+    @Published private(set) var gemmaSnapshot = GemmaDownloadSnapshot.empty
+    @Published private(set) var gemmaReady = GemmaBundle.isDownloaded
+    /// Title of the last Gemma-written song (shown with the result).
+    @Published private(set) var lastSongTitle: String?
+    /// True while a Create-a-song chain (writing or performing) runs.
+    @Published private(set) var isCreatingSong = false
+    /// A Create tap arrived before the writing model was downloaded:
+    /// when its download completes, the chain starts on its own.
+    private var awaitingGemmaDownload = false
+
     /// True while the background download session has a live run.
     var isDownloading: Bool { downloadSnapshot.isActive }
 
@@ -75,6 +86,8 @@ final class GenerationViewModel: ObservableObject {
 
     private let engine: MusicEngine = MLXACEStepEngine()
     private let downloader = ModelDownloader.shared
+    private let gemmaDownloader = GemmaDownloader.shared
+    private let songwriter = GemmaSongwriter.shared
     private let cancellation = CancellationFlag()
     private var logger: RunLogger?
     private var ticker: Task<Void, Never>?
@@ -174,9 +187,11 @@ final class GenerationViewModel: ObservableObject {
             }
         }
         wireDownloader()
+        wireGemmaDownloader()
         // Re-attach to the background session and auto-resume an
         // interrupted download from the persisted state.
         downloader.restore()
+        gemmaDownloader.restore()
         // Build 4: validate what earlier builds called complete —
         // a corrupt file (André's turbo model) is repaired here,
         // before it can poison a generation.
@@ -204,6 +219,36 @@ final class GenerationViewModel: ObservableObject {
                     self.errorMessage = "\(error)"
                 }
                 self.refreshModelsReady()
+            }
+        }
+    }
+
+    /// Build 9: Gemma download wiring. The snapshot drives the
+    /// progress UI under the Create button; when a Create tap is
+    /// waiting on this download, its completion starts the chain
+    /// automatically and its failure surfaces the reason.
+    private func wireGemmaDownloader() {
+        gemmaDownloader.onSnapshot = { [weak self] snapshot in
+            Task { @MainActor in
+                guard let self else { return }
+                self.gemmaSnapshot = snapshot
+                self.gemmaReady = GemmaBundle.isDownloaded
+                guard self.awaitingGemmaDownload else { return }
+                switch snapshot.status {
+                case .complete:
+                    self.awaitingGemmaDownload = false
+                    self.createSong()
+                case .failed(let message):
+                    self.awaitingGemmaDownload = false
+                    self.errorMessage = message
+                case .insufficientSpace(let needed, let available):
+                    self.awaitingGemmaDownload = false
+                    self.errorMessage = "Not enough free space for the writing model — "
+                        + "it needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) more, "
+                        + "but only \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is free."
+                default:
+                    break
+                }
             }
         }
     }
@@ -295,11 +340,23 @@ final class GenerationViewModel: ObservableObject {
                 + "Tap Repair to re-download just that file."
             return
         }
+        let started = Date()
+        let limitAtStartMB = beginRunSetup(stage: "Starting", started: started)
+        runEnginePhase(
+            caption: caption, lyrics: lyrics, extraNotes: "",
+            started: started, limitAtStartMB: limitAtStartMB)
+    }
+
+    /// Shared run setup for the manual Generate path: state reset,
+    /// idle timer, in-progress snapshot, ticker. The Gemma chain
+    /// does the same setup itself (its first stage is the writing).
+    @discardableResult
+    private func beginRunSetup(stage: String, started: Date) -> Double {
         isGenerating = true
         errorMessage = nil
         lastOutputURL = nil
         lastMetadataSummary = nil
-        stageLabel = "Starting"
+        stageLabel = stage
         stageFraction = nil
         elapsedSeconds = 0
         peakMemoryMB = 0
@@ -315,9 +372,21 @@ final class GenerationViewModel: ObservableObject {
         // memory breadcrumb (footprint + available + limit, persisted
         // in Documents) — and the limit is also kept for the run row.
         sampleMemory()
-        let limitAtStartMB = liveMemoryMB + availableMemoryMB
-        inProgress.begin(tier: tier.rawValue, durationSeconds: durationSeconds, stage: "Starting")
+        inProgress.begin(tier: tier.rawValue, durationSeconds: durationSeconds, stage: stage)
+        startTicker(started: started)
+        return liveMemoryMB + availableMemoryMB
+    }
 
+    /// The engine phase of a run: builds the request, runs the
+    /// engine on a task, logs the run row and tears the run state
+    /// down. Used by the manual path (via `generate()`) and by the
+    /// Gemma chain (after the writing step has unloaded Gemma).
+    /// Assumes the setup (ticker, idle timer, in-progress snapshot)
+    /// has already happened under the same `started` clock.
+    private func runEnginePhase(
+        caption: String, lyrics: String, extraNotes: String,
+        started: Date, limitAtStartMB: Double
+    ) {
         let request = GenerationRequest(
             caption: caption,
             lyrics: lyrics,
@@ -329,12 +398,9 @@ final class GenerationViewModel: ObservableObject {
         let coldOrWarm = "cold"
         let thermalBefore = ProcessInfo.processInfo.thermalState
         let batteryBefore = Self.batteryPercent()
-        let started = Date()
         let outputURL = outputsDirectory.appendingPathComponent(
             "song-\(Self.fileTimestamp(started))-\(tier.rawValue)-\(durationSeconds)s.wav"
         )
-
-        startTicker(started: started)
 
         Task {
             var outcome = "completed"
@@ -400,7 +466,9 @@ final class GenerationViewModel: ObservableObject {
             // limit measured at its start and the pinned engine
             // version (unless the row already carries richer notes).
             let limitNote = "Per-app limit ≈ \(Int(limitAtStartMB.rounded())) MB at run start; mlx-swift \(EngineVersions.mlxSwift)."
-            notes = notes.isEmpty ? limitNote : "\(notes) \(limitNote)"
+            notes = [extraNotes, notes, limitNote]
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
             let wall = Date().timeIntervalSince(started)
             elapsedSeconds = wall
             let lastStage = stageLabel
@@ -443,7 +511,100 @@ final class GenerationViewModel: ObservableObject {
             }
 
             isGenerating = false
+            isCreatingSong = false
         }
+    }
+
+    // MARK: - Gemma one-button creation (Build 9)
+
+    /// One tap: (download the writing model if needed →) Gemma
+    /// writes a brand-new song → Gemma unloads → ACE-Step performs
+    /// it. No form, no fields, no choices — the writing is steered
+    /// by the fixed Astrid persona preset with per-tap variation.
+    func createSong() {
+        guard !isGenerating, !isCreatingSong else { return }
+        guard !downloadSnapshot.isActive, !downloadSnapshot.isValidating else {
+            errorMessage = "Wait for the model download / verification to finish first."
+            return
+        }
+        guard modelsReady else {
+            // The music models come first; their download has its
+            // own progress UI in the bundles section.
+            downloadModels()
+            errorMessage = "Downloading the music models first — tap Create a song again when they're ready."
+            return
+        }
+        if let corrupt = Self.firstCorruptSafetensors(tier: tier) {
+            corruptFileName = corrupt
+            errorMessage = "A model file looks corrupted: \(corrupt). "
+                + "Tap Repair to re-download just that file."
+            return
+        }
+        guard GemmaBundle.isDownloaded else {
+            // First tap without the writing model: start its
+            // download (visible progress under the button); the
+            // snapshot handler continues the chain automatically
+            // when the download lands and verifies.
+            awaitingGemmaDownload = true
+            errorMessage = nil
+            gemmaDownloader.start()
+            return
+        }
+        runGemmaChain()
+    }
+
+    private func runGemmaChain() {
+        isCreatingSong = true
+        lastSongTitle = nil
+        let started = Date()
+        let limitAtStartMB = beginRunSetup(stage: "Writing song…", started: started)
+        let documents = documentsDirectory
+        let cancellation = self.cancellation
+        Task {
+            do {
+                let written = try await songwriter.writeSong(
+                    documentsDirectory: documents,
+                    cancellation: cancellation,
+                    stage: { [weak self] label in
+                        Task { @MainActor in
+                            self?.stageLabel = label
+                        }
+                    })
+                // Gemma has fully unloaded inside writeSong — hand
+                // its caption + lyrics to the ordinary engine phase.
+                self.lastSongTitle = written.title
+                self.runEnginePhase(
+                    caption: written.caption,
+                    lyrics: written.lyrics,
+                    extraNotes: "Written by Gemma 3 4B — \u{201C}\(written.title)\u{201D}.",
+                    started: started,
+                    limitAtStartMB: limitAtStartMB)
+            } catch is CancellationError {
+                finishFailedChain(message: nil, started: started)
+            } catch let error as GemmaWriterError {
+                finishFailedChain(message: error.userMessage, started: started)
+            } catch {
+                finishFailedChain(message: "The writing step failed — tap to try again.", started: started)
+            }
+        }
+    }
+
+    /// Tears down a run whose writing step failed or was cancelled
+    /// before the engine phase began. (Writing failures are also
+    /// recorded in gemma-writing-log.jsonl by the songwriter.)
+    private func finishFailedChain(message: String?, started: Date) {
+        ticker?.cancel()
+        sampleMemory()
+        inProgress.finish()
+        endBackgroundDrain()
+        UIApplication.shared.isIdleTimerDisabled = false
+        elapsedSeconds = Date().timeIntervalSince(started)
+        stageLabel = message == nil ? "Cancelled" : "Failed"
+        if let message {
+            errorMessage = message
+        }
+        isGenerating = false
+        isCreatingSong = false
     }
 
     func cancelGeneration() {

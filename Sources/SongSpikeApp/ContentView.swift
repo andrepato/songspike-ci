@@ -10,6 +10,7 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 modelsSection
+                createSection
                 if let killedRunNotes = viewModel.killedRunNotes {
                     // Build 7: the previous run died mid-generation —
                     // its killed row (stage reached, footprint vs
@@ -170,6 +171,49 @@ struct ContentView: View {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
+    /// Build 9: the one-button creation. One tap writes (Gemma) and
+    /// performs (ACE-Step) a brand-new song — no form, no fields.
+    /// While the writing model itself is still downloading, the
+    /// button area shows that download's progress instead; the song
+    /// chain then starts on its own when the model lands.
+    private var createSection: some View {
+        Section("Create") {
+            if viewModel.gemmaSnapshot.isActive {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(viewModel.gemmaSnapshot.status == .validating
+                        ? "Verifying the writing model…"
+                        : "Downloading the writing model…")
+                        .font(.headline)
+                    if let fileName = viewModel.gemmaSnapshot.fileName {
+                        Text(fileName)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    ProgressView(value: viewModel.gemmaSnapshot.overallFraction)
+                    Text("\(Int(viewModel.gemmaSnapshot.overallFraction * 100))% — "
+                        + "\(Self.formatBytes(viewModel.gemmaSnapshot.bytesDownloaded)) of \(Self.formatBytes(viewModel.gemmaSnapshot.bytesTotal))")
+                        .font(.footnote)
+                    Text("Continues in the background if you leave the app. "
+                        + "Your song starts automatically when the download finishes.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Button("Create a song") {
+                    viewModel.createSong()
+                }
+                .disabled(viewModel.isGenerating || viewModel.isVerifying || viewModel.isDownloading)
+                if !viewModel.gemmaReady {
+                    Text("First tap downloads the writing model (≈ 2.6 GB), "
+                        + "then creates the song. Later taps just create.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     private var songSection: some View {
         Section("Song") {
             TextField("Style / caption", text: $viewModel.caption, axis: .vertical)
@@ -226,6 +270,10 @@ struct ContentView: View {
 
     private var resultSection: some View {
         Section("Result") {
+            if let title = viewModel.lastSongTitle {
+                Text("“\(title)”")
+                    .font(.headline)
+            }
             if let metadata = viewModel.lastMetadataSummary {
                 Text(metadata)
                     .font(.footnote)

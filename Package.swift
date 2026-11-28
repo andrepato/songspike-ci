@@ -29,6 +29,28 @@ if withACE {
     appDependencies.append(
         // Product name verified in the engine's Package.swift (2026-11-16).
         .product(name: "ACEStepCore", package: "mlx-ace-step-swift"))
+    // Build 9: the Gemma songwriting stack (mlx-swift-lm). Version
+    // compatibility verified 2026-11-28 against the 3.32.3 tag's own
+    // manifest: mlx-swift-lm 3.32.3 requires mlx-swift
+    // .upToNextMinor(from: "0.32.3"), which the vendored engine's
+    // EXACT 0.32.3 pin satisfies — the pin is untouched. The trait
+    // must be named explicitly (the Perotta/101.ai lesson): without
+    // it SwiftPM resolves the package with its Hugging Face macros
+    // disabled. swift-transformers is a direct dependency because
+    // the #huggingFaceTokenizerLoader() macro expands to Tokenizers
+    // code in this target.
+    packageDependencies.append(
+        .package(
+            url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.32.3",
+            traits: ["FoundationModelsIntegration"]))
+    packageDependencies.append(
+        .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.5"))
+    appDependencies.append(contentsOf: [
+        .product(name: "MLXLLM", package: "mlx-swift-lm"),
+        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+        .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
+        .product(name: "Tokenizers", package: "swift-transformers"),
+    ])
 }
 
 let package = Package(

@@ -27,6 +27,9 @@ final class SpikeAppDelegate: NSObject, UIApplicationDelegate {
         // while a run is active or nothing is incomplete), so the
         // view model's own restore call remains harmless.
         ModelDownloader.shared.restore()
+        // Build 9: same delegate-level re-attach for the Gemma
+        // writing model's background session.
+        GemmaDownloader.shared.restore()
         return true
     }
 
@@ -35,6 +38,13 @@ final class SpikeAppDelegate: NSObject, UIApplicationDelegate {
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
+        // Build 9: route by session identifier — each downloader
+        // owns its session's completion handler.
+        if identifier == GemmaDownloader.backgroundSessionIdentifier {
+            GemmaDownloader.shared.setBackgroundCompletionHandler(completionHandler, for: identifier)
+            GemmaDownloader.shared.restore()
+            return
+        }
         ModelDownloader.shared.setBackgroundCompletionHandler(completionHandler, for: identifier)
         // Build 8: a background-events relaunch also re-adopts any
         // still-running task and chains the next file's task from

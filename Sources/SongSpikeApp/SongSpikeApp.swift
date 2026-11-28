@@ -19,6 +19,14 @@ final class SpikeAppDelegate: NSObject, UIApplicationDelegate {
         #if canImport(MetricKit)
         MetricKitReporter.shared.register()
         #endif
+        // Build 8: re-attach the model downloader at the app-delegate
+        // level, not only from the SwiftUI view model. When iOS
+        // relaunches the app in the background to deliver download
+        // events, no view model may ever be created — the delegate
+        // path is the only reliable one. restore() is guarded (no-op
+        // while a run is active or nothing is incomplete), so the
+        // view model's own restore call remains harmless.
+        ModelDownloader.shared.restore()
         return true
     }
 
@@ -28,6 +36,11 @@ final class SpikeAppDelegate: NSObject, UIApplicationDelegate {
         completionHandler: @escaping () -> Void
     ) {
         ModelDownloader.shared.setBackgroundCompletionHandler(completionHandler, for: identifier)
+        // Build 8: a background-events relaunch also re-adopts any
+        // still-running task and chains the next file's task from
+        // the persisted state within this wake, instead of waiting
+        // for the UI to appear.
+        ModelDownloader.shared.restore()
     }
 }
 #endif

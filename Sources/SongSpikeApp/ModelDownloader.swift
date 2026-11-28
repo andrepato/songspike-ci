@@ -143,6 +143,17 @@ struct FileDownloadState: Codable, Sendable {
     /// failed (base64 in the JSON via Data's default Codable). A file
     /// with resume data resumes mid-file; without it, it restarts.
     var resumeData: Data?
+    /// Build 8: the file has landed on disk and passed the size and
+    /// structural (safetensors header) checks, but its SHA-256 has
+    /// NOT been verified yet. The completion path defers the hash so
+    /// creating the NEXT file's background task is never blocked
+    /// behind hashing gigabytes — critical when the completion is
+    /// delivered in a short background relaunch wake. A pending file
+    /// is skipped by the run's advance logic (its bytes are on disk)
+    /// but is NOT complete: no `.complete` marker, not usable for
+    /// generation, until the deferred validation marks it complete
+    /// (or deletes and re-downloads it on a hash mismatch).
+    var landedPendingValidation: Bool = false
     /// Expected SHA-256 from the HF blobs API (`lfs.sha256`), present
     /// for every LFS file in these repos — all the safetensors carry
     /// one (Build 4). Nil for small non-LFS files and for state
@@ -167,6 +178,7 @@ struct FileDownloadState: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case name, size, completed, bytesDownloaded, resumeData
         case sha256, hashVerified, integrityFailures
+        case landedPendingValidation
     }
 
     init(name: String, size: Int64 = -1) {
@@ -184,6 +196,7 @@ struct FileDownloadState: Codable, Sendable {
         sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
         hashVerified = try container.decodeIfPresent(Bool.self, forKey: .hashVerified) ?? false
         integrityFailures = try container.decodeIfPresent(Int.self, forKey: .integrityFailures) ?? 0
+        landedPendingValidation = try container.decodeIfPresent(Bool.self, forKey: .landedPendingValidation) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -196,6 +209,7 @@ struct FileDownloadState: Codable, Sendable {
         try container.encodeIfPresent(sha256, forKey: .sha256)
         try container.encode(hashVerified, forKey: .hashVerified)
         try container.encode(integrityFailures, forKey: .integrityFailures)
+        try container.encode(landedPendingValidation, forKey: .landedPendingValidation)
     }
 }
 
@@ -320,7 +334,16 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// Progress updates, invoked whenever anything changes.
     var onSnapshot: (@Sendable (DownloadSnapshot) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return snapshotHandler }
-        set { lock.lock(); snapshotHandler = newValue; lock.unlock() }
+        set {
+            lock.lock(); snapshotHandler = newValue; lock.unlock()
+            // Build 8: hand the new subscriber the CURRENT truth
+            // immediately. After a system relaunch for background
+            // download events, the app delegate re-attaches the
+            // downloader before any UI exists; when the view model
+            // later wires its handler it must not sit on a stale
+            // empty snapshot until the next delegate callback.
+            if newValue != nil { emitSnapshot() }
+        }
     }
 
     /// Invoked once when a download run finishes or stops on an error.
@@ -357,8 +380,24 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private var repairFileNames: [String] = []
     /// A validation scan is in flight (snapshot display only).
     private var validating = false
+    // Build 8 state
+    /// Files whose deferred SHA-256 validation is currently running
+    /// (key "repoID/name"), claimed under the lock so the completion
+    /// path's deferred validation and the repair scan never hash the
+    /// same file twice at once.
+    private var hashClaims: Set<String> = []
+    /// Last byte count the watchdog observed on the current task —
+    /// a task whose counter advanced is making progress even if no
+    /// delegate callback landed in this process yet (relaunch case).
+    private var lastObservedTaskBytes: Int64 = -1
+    private var lastObservedTaskIdentifier: Int?
 
     private let watchdogQueue = DispatchQueue(label: "com.andrepato.songspike.watchdog")
+    /// Serial queue for deferred SHA-256 validation (Build 8): the
+    /// hash of a landed file runs here, never on the download
+    /// delegate queue, so chaining the next background task is never
+    /// blocked behind hashing gigabytes.
+    private let validationQueue = DispatchQueue(label: "com.andrepato.songspike.validation")
 
     override init() {
         persisted = Self.loadPersistedState() ?? DownloadStateFile()
@@ -369,36 +408,34 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
 
     /// Starts (or resumes) the download for `tier`. Safe to call while
     /// a download is already running — it just re-emits the snapshot.
+    ///
+    /// Build 8: when a persisted plan exists, the run resumes from it
+    /// IMMEDIATELY — the first background task is created/adopted
+    /// before any foreground work happens. Builds ≤7 awaited the
+    /// HF plan fetch (a foreground `URLSession.shared` call) and then
+    /// the multi-GB validation scan before creating the first task,
+    /// so an app backgrounded or terminated during that window had
+    /// NO background task at all and the download sat at 0 KB
+    /// forever (the SiteSpike failure class). The plan refresh and
+    /// the validation scan now run opportunistically in the
+    /// background (see `refreshPlanAndValidate`); anything they
+    /// invalidate is picked up by the still-running run's advance.
+    /// Only a first-ever download (no persisted plan) still builds
+    /// the plan first — there is nothing to resume without one, and
+    /// that path is a foreground user tap.
     func start(tier: PlannerTier) {
-        let session = ensureSession()
         lock.lock()
         if running {
             lock.unlock()
             emitSnapshot()
             return
         }
-        running = true
-        currentTier = tier
         lastFailureMessage = nil
         spaceBlock = nil
-        lastProgressAt = Date()
         persisted.activeTier = tier.rawValue
         persistLocked()
         lock.unlock()
-        emitSnapshot()
-        Task {
-            do {
-                try await self.buildPlan(tier: tier)
-            } catch {
-                self.finishRun(with: .failure(error))
-                return
-            }
-            // Build 4: never download on top of a corrupt "complete"
-            // file — validate first; anything the scan invalidates
-            // is simply incomplete for the run that follows.
-            self.validateCompletedFiles(tier: tier)
-            self.proceedWithRun(session: session, notify: true)
-        }
+        activateRun(tier: tier, notify: true, refreshInBackground: hasPersistedPlan(tier: tier))
     }
 
     /// Launch-time restore: re-attaches to the background session and,
@@ -408,15 +445,39 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// storage gate applies here too: if the device cannot hold the
     /// remaining bytes, the resume does not start and the snapshot
     /// carries the specific not-enough-space state instead.
+    ///
+    /// Build 8: called from the app delegate as well as the view
+    /// model (see SongSpikeApp.swift), so a background relaunch for
+    /// download events re-attaches even when no UI is created; and
+    /// the resume itself no longer waits on the foreground plan
+    /// fetch / validation scan (see `start`).
     func restore() {
-        let session = ensureSession()
+        _ = ensureSession()
         lock.lock()
         guard let activeRaw = persisted.activeTier,
               let tier = PlannerTier(rawValue: activeRaw),
               !running,
               let tierState = persisted.tiers[activeRaw],
-              tierState.repos.contains(where: { $0.files.contains { !$0.completed } })
+              tierState.repos.contains(where: {
+                  $0.files.contains { !$0.completed }
+              })
         else {
+            lock.unlock()
+            emitSnapshot()
+            return
+        }
+        lock.unlock()
+        activateRun(tier: tier, notify: false, refreshInBackground: true)
+    }
+
+    /// Shared run activation (Build 8). Sets the run state, then
+    /// either proceeds at once from the persisted plan (refreshing
+    /// it opportunistically in the background) or — only when no
+    /// plan exists yet — builds the plan first and proceeds after.
+    private func activateRun(tier: PlannerTier, notify: Bool, refreshInBackground: Bool) {
+        let session = ensureSession()
+        lock.lock()
+        if running {
             lock.unlock()
             emitSnapshot()
             return
@@ -426,22 +487,66 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lastProgressAt = Date()
         lock.unlock()
         emitSnapshot()
-        Task {
-            // Build 7 (review fix 6): mark validating BEFORE the
-            // network buildPlan — Build 6 only set the flag inside
-            // validateCompletedFiles, leaving a window where Generate
-            // was enabled while the scan could still delete files.
-            self.setValidating(true)
-            // Refresh the plan if the app died mid-plan; buildPlan is
-            // idempotent and keeps stored per-file state. Offline is
-            // fine — the persisted plan is enough to resume its files.
-            try? await self.buildPlan(tier: tier)
-            // Build 4 repair scan, same as start(): a corrupt
-            // "complete" file is invalidated and re-fetched by the
-            // run that follows instead of poisoning generation.
-            self.validateCompletedFiles(tier: tier)
-            self.proceedWithRun(session: session, notify: false)
+        if refreshInBackground {
+            proceedWithRun(session: session, notify: notify)
+            Task {
+                await self.refreshPlanAndValidate(tier: tier)
+            }
+        } else if hasPersistedPlan(tier: tier) {
+            proceedWithRun(session: session, notify: notify)
+        } else {
+            Task {
+                do {
+                    try await self.buildPlan(tier: tier)
+                } catch {
+                    self.finishRun(with: .failure(error))
+                    return
+                }
+                self.validateCompletedFiles(tier: tier)
+                self.proceedWithRun(session: session, notify: notify)
+            }
         }
+    }
+
+    /// Opportunistic plan refresh + repair validation (Build 8),
+    /// always off the run's critical path: refreshes per-file sizes
+    /// and expected hashes from HF (idempotent; offline is fine —
+    /// the persisted plan is enough to resume its files), then runs
+    /// the Build 4 validation scan. If the scan invalidated files
+    /// while a run is active, the run's advance logic is reconciled
+    /// so the invalidated files re-download within the same run; if
+    /// the run ended meanwhile, a fresh background-capable run is
+    /// activated for them.
+    private func refreshPlanAndValidate(tier: PlannerTier) async {
+        // Build 7 (review fix 6): mark validating BEFORE the
+        // network buildPlan, so Generate stays gated for the whole
+        // window in which the scan could still delete files.
+        setValidating(true)
+        try? await buildPlan(tier: tier)
+        let invalidated = validateCompletedFiles(tier: tier)
+        if isRunActive(tier: tier) {
+            if let session {
+                reconcileAndAdvance(session: session)
+            }
+        } else if !invalidated.isEmpty {
+            activateRun(tier: tier, notify: false, refreshInBackground: false)
+        }
+    }
+
+    /// Synchronous locked accessor (NSLock is unavailable in async
+    /// contexts): is a run for this tier currently active?
+    private func isRunActive(tier: PlannerTier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running && currentTier == tier
+    }
+
+    /// True when any plan state exists for the tier. Synchronous
+    /// locked accessor (NSLock is unavailable in async contexts).
+    private func hasPersistedPlan(tier: PlannerTier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return persisted.tiers[tier.rawValue] != nil
     }
 
     /// Launch-time repair scan (Build 4): validates the tier's
@@ -469,10 +574,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 self.emitSnapshot()
                 return
             }
-            // Re-download only what the scan invalidated, via the
-            // ordinary start path (plan + scan again — now clean —
-            // then the storage gate, then one file at a time).
-            self.start(tier: tier)
+            // Re-download only what the scan invalidated (storage
+            // gate included, via the ordinary run path).
+            self.activateRun(tier: tier, notify: false, refreshInBackground: false)
         }
     }
 
@@ -506,6 +610,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.lock()
         updateFileLocked(tier: tier, repoID: repoID, fileName: fileName) { state in
             state.completed = false
+            state.landedPendingValidation = false
             state.bytesDownloaded = 0
             state.resumeData = nil
             state.hashVerified = false
@@ -562,7 +667,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             let repo = BundleRepo(repoID: repoState.repoID, approxMegabytes: 0)
             let directory = ModelBundles.repoDirectory(repo)
             var repoInvalidated = false
-            for file in repoState.files where file.completed {
+            for file in repoState.files where file.completed || file.landedPendingValidation {
                 let url = directory.appendingPathComponent(file.name)
                 var valid = true
                 // Size truth: missing or wrong-sized is corrupt.
@@ -574,15 +679,35 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 if valid && file.name.hasSuffix(".safetensors") {
                     valid = ModelIntegrity.validateSafetensorsHeader(at: url)
                 }
-                if valid, let expected = file.sha256, !file.hashVerified {
-                    valid = ModelIntegrity.sha256Hex(ofFileAt: url) == expected
-                    if valid {
+                // Hash check: for completed files, copies never
+                // hash-verified; for Build 8 pending files, always —
+                // the hash is exactly what their completion waits on.
+                if valid, let expected = file.sha256,
+                   !file.hashVerified || file.landedPendingValidation {
+                    // Claim the file so the deferred validation (and
+                    // any concurrent scan) doesn't hash it twice. If
+                    // another path holds the claim, it settles the
+                    // file — leave it alone here.
+                    let claimKey = "\(repoState.repoID)/\(file.name)"
+                    lock.lock()
+                    let claimed = hashClaims.insert(claimKey).inserted
+                    lock.unlock()
+                    if claimed {
+                        let hashOK = ModelIntegrity.sha256Hex(ofFileAt: url) == expected
                         lock.lock()
-                        updateFileLocked(tier: tier, repoID: repoState.repoID, fileName: file.name) { state in
-                            state.hashVerified = true
+                        hashClaims.remove(claimKey)
+                        if hashOK {
+                            updateFileLocked(tier: tier, repoID: repoState.repoID, fileName: file.name) { state in
+                                state.hashVerified = true
+                                if state.landedPendingValidation {
+                                    state.landedPendingValidation = false
+                                    state.completed = true
+                                }
+                            }
+                            persistLocked()
                         }
-                        persistLocked()
                         lock.unlock()
+                        valid = hashOK
                     }
                 }
                 guard !valid else { continue }
@@ -591,8 +716,19 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                     // Automatic repair already failed twice for this
                     // file; leave the copy in place (generation's
                     // pre-flight check will name it and offer the
-                    // manual Repair) rather than loop downloads.
+                    // manual Repair) rather than loop downloads. A
+                    // pending file is un-pended so its state is honest
+                    // (plain incomplete, awaiting the manual Repair).
                     lock.lock()
+                    if file.landedPendingValidation {
+                        updateFileLocked(tier: tier, repoID: repoState.repoID, fileName: file.name) { state in
+                            state.landedPendingValidation = false
+                            state.completed = false
+                            state.bytesDownloaded = 0
+                            state.resumeData = nil
+                        }
+                        persistLocked()
+                    }
                     if lastFailureMessage == nil {
                         lastFailureMessage = "A model file looks corrupted: \(file.name). "
                             + "It could not be repaired automatically — use Repair to re-download it."
@@ -605,6 +741,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 lock.lock()
                 updateFileLocked(tier: tier, repoID: repoState.repoID, fileName: file.name) { state in
                     state.completed = false
+                    state.landedPendingValidation = false
                     state.bytesDownloaded = 0
                     state.resumeData = nil
                     state.hashVerified = false
@@ -620,9 +757,132 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             }
             if repoInvalidated {
                 deleteMarker(for: repo)
+            } else {
+                // A pending file the scan just settled may have
+                // completed the repo.
+                writeMarkerIfRepoComplete(tier: tier, repo: repo)
             }
         }
         return invalidated
+    }
+
+    // MARK: - Deferred hash validation (Build 8)
+
+    /// Enqueues the deferred SHA-256 validation of a landed file on
+    /// the serial validation queue. Called from the completion path
+    /// AFTER the next background task has been created, so the hash
+    /// never blocks chaining — least of all inside a background
+    /// relaunch wake, which iOS keeps short.
+    private func enqueueHashValidation(tier: PlannerTier, repoID: String, fileName: String) {
+        let claimKey = "\(repoID)/\(fileName)"
+        lock.lock()
+        guard hashClaims.insert(claimKey).inserted else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        validationQueue.async { [weak self] in
+            self?.resolvePendingValidation(
+                tier: tier, repoID: repoID, fileName: fileName, claimKey: claimKey)
+        }
+    }
+
+    /// Settles one pending file: SHA-256 against the HF-published
+    /// hash where one exists (files without one were already
+    /// size- and header-checked at landing). Pass → the file is
+    /// marked complete and its repo marker refreshed. Fail → the
+    /// copy is deleted, the failure counted, and the file is
+    /// re-downloaded through the normal flow (within the active run
+    /// when there is one, otherwise via a fresh background-capable
+    /// activation) — unless it has already failed twice, in which
+    /// case it waits for the manual Repair like the scan's failures.
+    private func resolvePendingValidation(
+        tier: PlannerTier, repoID: String, fileName: String, claimKey: String
+    ) {
+        defer {
+            lock.lock()
+            hashClaims.remove(claimKey)
+            lock.unlock()
+            emitSnapshot()
+        }
+        let repo = BundleRepo(repoID: repoID, approxMegabytes: 0)
+        let url = ModelBundles.repoDirectory(repo).appendingPathComponent(fileName)
+        let expected = storedSHA256(tier: tier, repoID: repoID, fileName: fileName)
+        var valid = true
+        if let expected {
+            valid = ModelIntegrity.sha256Hex(ofFileAt: url) == expected
+        }
+
+        lock.lock()
+        // The scan (or a manual repair) may have settled or reset
+        // this file while the hash ran — only settle a file that is
+        // still pending.
+        let stillPending = persisted.tiers[tier.rawValue]?
+            .repos.first { $0.repoID == repoID }?
+            .files.first { $0.name == fileName }?
+            .landedPendingValidation ?? false
+        guard stillPending else {
+            lock.unlock()
+            return
+        }
+        var failures = 0
+        if valid {
+            updateFileLocked(tier: tier, repoID: repoID, fileName: fileName) { state in
+                state.completed = true
+                state.landedPendingValidation = false
+                if expected != nil {
+                    state.hashVerified = true
+                }
+            }
+        } else {
+            updateFileLocked(tier: tier, repoID: repoID, fileName: fileName) { state in
+                state.completed = false
+                state.landedPendingValidation = false
+                state.bytesDownloaded = 0
+                state.resumeData = nil
+                state.hashVerified = false
+                state.integrityFailures += 1
+                failures = state.integrityFailures
+            }
+            if !repairFileNames.contains(fileName) {
+                repairFileNames.append(fileName)
+            }
+        }
+        persistLocked()
+        let isRunning = running && currentTier == tier
+        let hasCurrentTask = currentDownloadTask != nil
+        lock.unlock()
+
+        if !valid {
+            try? FileManager.default.removeItem(at: url)
+            deleteMarker(for: repo)
+        } else {
+            writeMarkerIfRepoComplete(tier: tier, repo: repo)
+        }
+        emitSnapshot()
+
+        if valid {
+            // If this was the last outstanding piece of an active
+            // run, the advance logic now finishes it (its finish
+            // checks waited for pending validations to settle).
+            if isRunning && !hasCurrentTask, let session {
+                reconcileAndAdvance(session: session)
+            }
+        } else if failures < 2 {
+            if isRunning && !hasCurrentTask, let session {
+                reconcileAndAdvance(session: session)
+            } else if !isRunning {
+                activateRun(tier: tier, notify: false, refreshInBackground: false)
+            }
+        } else {
+            lock.lock()
+            if lastFailureMessage == nil {
+                lastFailureMessage = "A model file looks corrupted: \(fileName). "
+                    + "It could not be repaired automatically — use Repair to re-download it."
+            }
+            lock.unlock()
+            emitSnapshot()
+        }
     }
 
     /// Removes a repo's `.complete` marker — the counterpart of
@@ -841,6 +1101,24 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             lock.unlock()
             return
         }
+        // Build 8: sample the live task's own byte counter first.
+        // After a relaunch (or while this process was suspended —
+        // a dispatch timer cannot fire in a suspended process, and
+        // must not fire spuriously on the first tick after resume),
+        // bytes may have advanced without any delegate callback
+        // landing here yet; that IS progress, so refresh the idle
+        // clock instead of cancelling a healthy transfer.
+        if let task = currentDownloadTask {
+            let received = task.countOfBytesReceived
+            if lastObservedTaskIdentifier != task.taskIdentifier {
+                lastObservedTaskIdentifier = task.taskIdentifier
+                lastObservedTaskBytes = received
+                lastProgressAt = Date()
+            } else if received > lastObservedTaskBytes {
+                lastObservedTaskBytes = received
+                lastProgressAt = Date()
+            }
+        }
         let idle = Date().timeIntervalSince(lastProgressAt)
         guard idle > 60, hasBegunFile else {
             lock.unlock()
@@ -898,6 +1176,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 let destination = directory.appendingPathComponent(merged[index].name)
                 if repoComplete {
                     merged[index].completed = true
+                    merged[index].landedPendingValidation = false
                     merged[index].resumeData = nil
                     if merged[index].size > 0 {
                         merged[index].bytesDownloaded = merged[index].size
@@ -907,6 +1186,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                           diskSize > 0,
                           merged[index].size <= 0 || diskSize == merged[index].size {
                     merged[index].completed = true
+                    merged[index].landedPendingValidation = false
                     merged[index].bytesDownloaded = diskSize
                     merged[index].resumeData = nil
                 }
@@ -972,6 +1252,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// planners + text encoder: + tokenizer.json; VAE: model +
     /// config; plus each repo's small metadata files.
     private func fetchFileList(repoID: String) async throws -> [FileDownloadState] {
+        // NOTE (Build 8): this still uses the foreground
+        // URLSession.shared — deliberately. Since Build 8 it runs
+        // either opportunistically in the background (plan refresh,
+        // after the first background task already exists) or on the
+        // first-ever download's foreground user tap. It no longer
+        // gates resuming/creating background tasks, which was the
+        // actual defect; a background-session data task for a tiny
+        // JSON fetch would add a second session + delegate surface
+        // for no behavioural gain.
         guard let url = URL(string: "https://huggingface.co/api/models/\(repoID)?blobs=true") else {
             throw ModelDownloaderError.fileListFailed(repoID: repoID, underlying: "bad URL")
         }
@@ -1001,21 +1290,56 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 return
             }
             guard let next = self.nextIncompleteLocked(tier: tier) else {
+                // Build 8 finish guards: never finish while a landed
+                // file's hash is still outstanding, or while the
+                // persisted plan is partial (a process died mid-plan;
+                // the background refresh completes it and reconciles
+                // again). The run simply stays active meanwhile.
+                let settled = !self.hasPendingValidationLocked(tier: tier)
+                    && self.planIsCompleteLocked(tier: tier)
                 self.lock.unlock()
-                self.finishRun(with: .success(()))
+                if settled {
+                    self.finishRun(with: .success(()))
+                }
                 return
             }
             let expectedURL = Self.downloadURL(repoID: next.repo.repoID, file: next.file.name)
+            let expectedDescription = "\(next.repo.repoID)/\(next.file.name)"
             let downloads = tasks.compactMap { $0 as? URLSessionDownloadTask }
-            if let live = downloads.first(where: {
-                $0.originalRequest?.url == expectedURL || $0.currentRequest?.url == expectedURL
-            }) {
+            // Adoption matching (Build 8): taskDescription first
+            // (stamped at creation, survives relaunch, and is the
+            // only handle a resume-data task reliably carries), then
+            // request URL, then — the plan is strictly one task at a
+            // time — a single live download task IS the next file's
+            // task (the pre-Build 8 relaunch case: tasks created by
+            // older builds carry no description, and resume-data
+            // tasks may carry no usable request URL; Builds ≤7
+            // matched URL only and could start a duplicate task
+            // alongside the live one).
+            let live = downloads.first(where: { $0.taskDescription == expectedDescription })
+                ?? downloads.first(where: {
+                    $0.originalRequest?.url == expectedURL || $0.currentRequest?.url == expectedURL
+                })
+                ?? (downloads.count == 1 ? downloads[0] : nil)
+            if let live {
                 self.currentRepoID = next.repo.repoID
                 self.currentFileName = next.file.name
                 self.currentTaskIdentifier = live.taskIdentifier
                 self.currentDownloadTask = live
                 self.hasBegunFile = true
                 self.lastProgressAt = Date()
+                self.lastObservedTaskIdentifier = live.taskIdentifier
+                self.lastObservedTaskBytes = live.countOfBytesReceived
+                let received = live.countOfBytesReceived
+                if received > 0 {
+                    self.updateFileLocked(
+                        tier: tier, repoID: next.repo.repoID, fileName: next.file.name
+                    ) { state in
+                        if received > state.bytesDownloaded {
+                            state.bytesDownloaded = received
+                        }
+                    }
+                }
                 // The plan is strictly one file at a time — cancel any
                 // stray tasks from an earlier interrupted state.
                 for other in downloads where other.taskIdentifier != live.taskIdentifier {
@@ -1045,6 +1369,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 ModelDownloaderError.downloadFailed(file: file.name, underlying: "bad URL")))
             return
         }
+        // Build 8: stamp the task so a later process can re-adopt
+        // it by identity — resume-data tasks may carry no usable
+        // request URL after a relaunch.
+        task.taskDescription = "\(repo.repoID)/\(file.name)"
         lock.lock()
         currentRepoID = repo.repoID
         currentFileName = file.name
@@ -1052,6 +1380,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentDownloadTask = task
         hasBegunFile = true
         lastProgressAt = Date()
+        lastObservedTaskIdentifier = task.taskIdentifier
+        lastObservedTaskBytes = task.countOfBytesReceived
         lock.unlock()
         task.resume()
         emitSnapshot()
@@ -1069,8 +1399,17 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentRepoID = nil
         currentFileName = nil
         guard let next = nextIncompleteLocked(tier: tier) else {
+            // Build 8 finish guards, same as reconcile: a landed
+            // file's deferred hash, or a partial plan awaiting its
+            // background refresh, keeps the run active — the
+            // validation/refresh completion reconciles it to a
+            // finish (or to the re-download of a failed file).
+            let settled = !hasPendingValidationLocked(tier: tier)
+                && planIsCompleteLocked(tier: tier)
             lock.unlock()
-            finishRun(with: .success(()))
+            if settled {
+                finishRun(with: .success(()))
+            }
             return
         }
         lock.unlock()
@@ -1225,19 +1564,22 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // (Build 4): size alone proved nothing — André's turbo file
         // had the right byte count and a destroyed header. A
         // safetensors must parse structurally, and any file with an
-        // HF-published SHA-256 must match it. A failed copy is
-        // deleted and the file retried once through the normal flow;
-        // a second failure stops the run with the corrupt-file
-        // error instead of poisoning the bundle.
-        var integrityVerifiedHash = false
+        // HF-published SHA-256 must match it before it may be marked
+        // complete (Build 8 defers only WHEN the hash runs, never
+        // whether it gates completion). A copy failing the inline
+        // structural check is deleted and the file retried once
+        // through the normal flow; a second failure stops the run
+        // with the corrupt-file error instead of poisoning the
+        // bundle.
+        // Build 8: only the cheap structural check runs inline.
+        // The SHA-256 is deferred until after the next background
+        // task has been chained (see the pending-validation path
+        // below) — hashing gigabytes inside this callback blocked
+        // chaining behind it, and inside a background relaunch wake
+        // it could outlast the wake entirely.
         var integrityValid = true
         if match.fileName.hasSuffix(".safetensors") {
             integrityValid = ModelIntegrity.validateSafetensorsHeader(at: destination)
-        }
-        if integrityValid,
-           let expectedSHA = storedSHA256(tier: match.tier, repoID: match.repoID, fileName: match.fileName) {
-            integrityVerifiedHash = ModelIntegrity.sha256Hex(ofFileAt: destination) == expectedSHA
-            integrityValid = integrityVerifiedHash
         }
         if !integrityValid {
             try? FileManager.default.removeItem(at: destination)
@@ -1246,6 +1588,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             var failures = 0
             updateFileLocked(tier: match.tier, repoID: match.repoID, fileName: match.fileName) { state in
                 state.completed = false
+                state.landedPendingValidation = false
                 state.bytesDownloaded = 0
                 state.resumeData = nil
                 state.hashVerified = false
@@ -1282,11 +1625,13 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let isCurrent = running && currentTaskIdentifier == downloadTask.taskIdentifier
         lastProgressAt = Date()
         updateFileLocked(tier: match.tier, repoID: match.repoID, fileName: match.fileName) { state in
-            state.completed = true
+            // Build 8: landed, size- and header-checked, hash still
+            // outstanding. NOT complete — no marker is written and
+            // generation cannot use the file until the deferred
+            // validation settles it (integrity rule unchanged).
+            state.completed = false
+            state.landedPendingValidation = true
             state.resumeData = nil
-            if integrityVerifiedHash {
-                state.hashVerified = true
-            }
             if let landedSize {
                 state.bytesDownloaded = landedSize
                 if state.size <= 0 { state.size = landedSize }
@@ -1297,11 +1642,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         persistLocked()
         lock.unlock()
 
-        writeMarkerIfRepoComplete(tier: match.tier, repo: repo)
         emitSnapshot()
         if isCurrent {
+            // Chain the NEXT file's background task FIRST, within
+            // this wake; the hash runs afterwards on the validation
+            // queue and settles this file independently.
             advanceAfterCurrentFile()
         }
+        enqueueHashValidation(tier: match.tier, repoID: match.repoID, fileName: match.fileName)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -1421,16 +1769,42 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     }
 
     /// The next incomplete (repo, file) in plan order. Call with lock held.
+    /// Build 8: landed-pending-validation files are skipped — their
+    /// bytes are on disk; only their hash is outstanding, and the
+    /// deferred validation (not a re-download) settles them.
     private func nextIncompleteLocked(tier: PlannerTier) -> (repo: BundleRepo, file: FileDownloadState)? {
         guard let tierState = persisted.tiers[tier.rawValue] else { return nil }
         for repo in ModelBundles.repos(for: tier) {
             guard let repoState = tierState.repos.first(where: { $0.repoID == repo.repoID })
             else { continue }
-            if let file = repoState.files.first(where: { !$0.completed }) {
+            if let file = repoState.files.first(where: {
+                !$0.completed && !$0.landedPendingValidation
+            }) {
                 return (repo, file)
             }
         }
         return nil
+    }
+
+    /// True while any landed file still awaits its deferred hash
+    /// validation. Call with lock held. A run must not finish while
+    /// this holds — the pending files are not complete yet.
+    private func hasPendingValidationLocked(tier: PlannerTier) -> Bool {
+        persisted.tiers[tier.rawValue]?.repos.contains { repoState in
+            repoState.files.contains { $0.landedPendingValidation }
+        } ?? false
+    }
+
+    /// True when the persisted plan covers every repo of the tier.
+    /// Call with lock held. A run must not finish while this is
+    /// false: the state can be a partial plan persisted by a process
+    /// that died mid-plan-build, and the background refresh is what
+    /// completes it.
+    private func planIsCompleteLocked(tier: PlannerTier) -> Bool {
+        guard let tierState = persisted.tiers[tier.rawValue] else { return false }
+        return ModelBundles.repos(for: tier).allSatisfy { repo in
+            tierState.repos.contains { $0.repoID == repo.repoID }
+        }
     }
 
     /// Call with lock held.
@@ -1530,10 +1904,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         var downloaded: Int64 = 0
         var filesTotal = 0
         var filesCompleted = 0
+        var filesPendingValidation = 0
         for repoState in tierState.repos {
             for file in repoState.files {
                 filesTotal += 1
                 if file.completed { filesCompleted += 1 }
+                if file.landedPendingValidation { filesPendingValidation += 1 }
                 if file.size > 0 {
                     total += file.size
                     downloaded += file.completed ? file.size : min(file.bytesDownloaded, file.size)
@@ -1549,6 +1925,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         snapshot.bytesDownloaded = downloaded
         snapshot.filesTotal = filesTotal
         snapshot.filesCompleted = filesCompleted
+        // Build 8: while a landed file's deferred hash is
+        // outstanding the UI's "Verifying model files…" state is
+        // the truth — the bytes are here, the file is not complete.
+        if filesPendingValidation > 0 {
+            snapshot.isValidating = true
+        }
         snapshot.overallFraction = total > 0 ? Double(downloaded) / Double(total) : 0
         snapshot.hasResumableState = !running && filesTotal > 0 && filesCompleted < filesTotal
 

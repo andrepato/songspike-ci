@@ -112,9 +112,19 @@ enum ModelIntegrity {
 
     /// Hex SHA-256 of a whole file, read in 4 MB chunks. Nil when the
     /// file cannot be read.
-    static func sha256Hex(ofFileAt url: URL) -> String? {
+    /// Streams the file in 4 MB chunks (never a whole-file read —
+    /// a multi-GB model file must not land in RAM; on a 4–6 GB
+    /// phone that would be a jetsam kill). `progress`, when given,
+    /// is called with the fraction hashed so far (Build 10: the
+    /// verification phase is visible per file, not a bare label).
+    static func sha256Hex(
+        ofFileAt url: URL,
+        progress: ((Double) -> Void)? = nil
+    ) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
+        let total = fileSize(at: url) ?? 0
+        var hashed: Int64 = 0
         var hasher = SHA256Hasher()
         while true {
             let chunk: Data?
@@ -127,6 +137,10 @@ enum ModelIntegrity {
             // swift-corelibs-foundation — both end the loop.
             guard let chunk, !chunk.isEmpty else { break }
             hasher.update(chunk)
+            hashed += Int64(chunk.count)
+            if let progress, total > 0 {
+                progress(min(1, Double(hashed) / Double(total)))
+            }
         }
         return hasher.finalizeHex()
     }

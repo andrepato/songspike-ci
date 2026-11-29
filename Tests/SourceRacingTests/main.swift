@@ -118,8 +118,19 @@ check("preference labels",
 //     entry point): exact mirror string for the weights file.
 check("gemma weights mirror url",
       DownloadSource.hfMirror.fileURL(
-        repoID: "mlx-community/gemma-3-text-4b-it-4bit", file: "model.safetensors")?.absoluteString
-        == "https://hf-mirror.com/mlx-community/gemma-3-text-4b-it-4bit/resolve/main/model.safetensors")
+        repoID: "mlx-community/gemma-3-1b-it-4bit", file: "model.safetensors")?.absoluteString
+        == "https://hf-mirror.com/mlx-community/gemma-3-1b-it-4bit/resolve/main/model.safetensors")
+
+// 11. Build 10 (download detail): a race persists BOTH sources'
+//     probe speeds for the side-by-side display.
+// The accessors round-trip through UserDefaults directly (the
+// race itself needs a live network and is not exercised here).
+UserDefaults.standard.set(4_000_000.0, forKey: SourceRacer.probeSpeedKey(for: .huggingFace))
+UserDefaults.standard.set(9_000_000.0, forKey: SourceRacer.probeSpeedKey(for: .hfMirror))
+let speeds = SourceRacer.probeSpeeds()
+check("probe speeds persist per source", speeds.hf == 4_000_000 && speeds.mirror == 9_000_000)
+check("probe speed keys differ per source",
+      SourceRacer.probeSpeedKey(for: .huggingFace) != SourceRacer.probeSpeedKey(for: .hfMirror))
 
 if failures > 0 {
     print("\(failures) FAILURE(S)")

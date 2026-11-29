@@ -1,10 +1,17 @@
 import SwiftUI
 
-/// The spike's one screen. Sections, top to bottom: model bundles,
-/// song inputs, live run readouts, result (playback / share / log row).
+/// The spike's one screen. Sections, top to bottom: model bundles
+/// (with the detailed download view), Create (one button + style
+/// sheet), the now-creating lyrics while a song is performed, live
+/// run readouts, result (playback / share / log row), My Songs.
+/// Build 10 removed every manual control (text fields, tier /
+/// duration pickers, Generate button) on André's order — feedback
+/// and visibility stayed detailed; controls did not.
 struct ContentView: View {
     @StateObject private var viewModel = GenerationViewModel()
     @StateObject private var player = AudioPlayer()
+    /// Build 10: the Create button's one question — the style sheet.
+    @State private var showingStylePicker = false
 
     var body: some View {
         NavigationStack {
@@ -34,10 +41,15 @@ struct ContentView: View {
                             .foregroundStyle(.orange)
                     }
                 }
-                songSection
+                if viewModel.isCreatingSong, let title = viewModel.creatingTitle {
+                    nowCreatingSection(title: title)
+                }
                 runSection
                 if viewModel.lastOutputURL != nil {
                     resultSection
+                }
+                if !viewModel.createdSongs.isEmpty {
+                    mySongsSection
                 }
                 if let errorMessage = viewModel.errorMessage {
                     Section {
@@ -52,6 +64,9 @@ struct ContentView: View {
                 if let newURL {
                     player.load(url: newURL)
                 }
+            }
+            .sheet(isPresented: $showingStylePicker) {
+                stylePickerSheet
             }
         }
     }
@@ -87,16 +102,10 @@ struct ContentView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Picker("Planner tier", selection: $viewModel.tier) {
-                ForEach(PlannerTier.allCases) { tier in
-                    Text(tier.displayName).tag(tier)
-                }
-            }
-            // Build 5 (fix 8): changing tier mid-run fires a repair
-            // scan that can hash gigabytes alongside the generation —
-            // and changing it mid-verify races the scan. Disabled in
-            // both states.
-            .disabled(viewModel.isGenerating || viewModel.isVerifying)
+            // Build 10: the tier picker left the UI with the other
+            // manual controls (André: "delete the other stuff in
+            // the UI") — the tier stays an internal engine default
+            // in code; all feedback below stays detailed.
             // Build 10: fastest-source racing — Auto measures both
             // sources on this device and downloads from the winner;
             // or pin a source. Applies to the next file downloaded.
@@ -179,6 +188,22 @@ struct ContentView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+            // Build 10 (download detail): live speed + ETA from the
+            // task byte counters, both sources' probe speeds, the
+            // per-file list and the verification phase — detail
+            // through information, never invented numbers.
+            downloadDetail(
+                rows: snapshot.fileRows.map {
+                    (name: $0.name, label: $0.label, size: $0.sizeBytes,
+                     bytes: $0.bytesDownloaded, state: $0.state)
+                },
+                liveBytesPerSecond: snapshot.liveBytesPerSecond,
+                etaSeconds: snapshot.etaSeconds,
+                probeSpeedHF: snapshot.probeSpeedHF,
+                probeSpeedMirror: snapshot.probeSpeedMirror,
+                verifyingFileName: snapshot.verifyingFileName,
+                verifyingFraction: snapshot.verifyingFraction,
+                verifyingElapsedSeconds: snapshot.verifyingElapsedSeconds)
             if snapshot.status == .downloading {
                 Text("Continues in the background if you leave the app. "
                     + "If a download stops, the reason appears here and "
@@ -199,6 +224,89 @@ struct ContentView: View {
 
     private static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    /// Build 10 (download detail): the detailed block shared by
+    /// both downloaders — live speed + ETA (honest: "warming up"
+    /// until the byte counters support a figure), both sources'
+    /// measured probe speeds, the verification phase for the file
+    /// being hashed, and one row per file with its state.
+    @ViewBuilder
+    private func downloadDetail(
+        rows: [(name: String, label: String, size: Int64, bytes: Int64, state: String)],
+        liveBytesPerSecond: Double,
+        etaSeconds: Double,
+        probeSpeedHF: Double,
+        probeSpeedMirror: Double,
+        verifyingFileName: String?,
+        verifyingFraction: Double,
+        verifyingElapsedSeconds: Double
+    ) -> some View {
+        if liveBytesPerSecond > 0 {
+            Text("Speed: \(SourceRaceResult.formatSpeed(liveBytesPerSecond))"
+                + (etaSeconds > 0 ? " — about \(Self.formatDuration(etaSeconds)) left" : ""))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else {
+            Text("Speed: warming up…")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        if probeSpeedHF > 0 || probeSpeedMirror > 0 {
+            Text("Probe: huggingface.co "
+                + (probeSpeedHF > 0 ? SourceRaceResult.formatSpeed(probeSpeedHF) : "no sample")
+                + " · hf-mirror.com "
+                + (probeSpeedMirror > 0 ? SourceRaceResult.formatSpeed(probeSpeedMirror) : "no sample"))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        if let verifyingFileName {
+            Text("Verifying \(verifyingFileName) — \(Int(verifyingFraction * 100))% "
+                + "(\(Self.formatDuration(verifyingElapsedSeconds)))")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            ProgressView(value: verifyingFraction)
+        }
+        ForEach(rows, id: \.name) { row in
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(row.label)
+                        .font(.footnote.bold())
+                    Spacer()
+                    Text(Self.stateLabel(row.state))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Text(row.name)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if row.size > 0 {
+                    ProgressView(value: min(1, Double(row.bytes) / Double(row.size)))
+                    Text("\(Self.formatBytes(row.bytes)) of \(Self.formatBytes(row.size))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private static func stateLabel(_ state: String) -> String {
+        switch state {
+        case "downloading": return "Downloading"
+        case "waiting": return "Waiting"
+        case "partial": return "Partly downloaded"
+        case "verifying": return "Landed — verifying"
+        case "verified": return "Verified ✓"
+        case "landed": return "Downloaded"
+        default: return state
+        }
+    }
+
+    private static func formatDuration(_ seconds: Double) -> String {
+        if seconds < 60 { return "\(Int(seconds.rounded())) s" }
+        if seconds < 3600 { return "\(Int((seconds / 60).rounded())) min" }
+        return String(format: "%.1f h", seconds / 3600)
     }
 
     /// Build 9: the one-button creation. One tap writes (Gemma) and
@@ -232,18 +340,33 @@ struct ContentView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    downloadDetail(
+                        rows: viewModel.gemmaSnapshot.fileRows.map {
+                            (name: $0.name, label: $0.label, size: $0.sizeBytes,
+                             bytes: $0.bytesDownloaded, state: $0.state)
+                        },
+                        liveBytesPerSecond: viewModel.gemmaSnapshot.liveBytesPerSecond,
+                        etaSeconds: viewModel.gemmaSnapshot.etaSeconds,
+                        probeSpeedHF: viewModel.gemmaSnapshot.probeSpeedHF,
+                        probeSpeedMirror: viewModel.gemmaSnapshot.probeSpeedMirror,
+                        verifyingFileName: viewModel.gemmaSnapshot.verifyingFileName,
+                        verifyingFraction: viewModel.gemmaSnapshot.verifyingFraction,
+                        verifyingElapsedSeconds: viewModel.gemmaSnapshot.verifyingElapsedSeconds)
                     Text("Continues in the background if you leave the app. "
                         + "Your song starts automatically when the download finishes.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             } else {
+                // Build 10: the button asks ONE question — the
+                // style — in a sheet; one tap on a style runs the
+                // whole chain.
                 Button("Create a song") {
-                    viewModel.createSong()
+                    showingStylePicker = true
                 }
                 .disabled(viewModel.isGenerating || viewModel.isVerifying || viewModel.isDownloading)
                 if !viewModel.gemmaReady {
-                    Text("First tap downloads the writing model (≈ 2.6 GB), "
+                    Text("First tap downloads the writing model (≈ 0.8 GB), "
                         + "then creates the song. Later taps just create.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -252,24 +375,74 @@ struct ContentView: View {
         }
     }
 
-    private var songSection: some View {
-        Section("Song") {
-            TextField("Style / caption", text: $viewModel.caption, axis: .vertical)
-                .lineLimit(2...4)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Lyrics")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $viewModel.lyrics)
-                    .frame(minHeight: 140)
-                    .font(.body.monospaced())
+    // Build 10: the manual Song section (style/lyrics text fields,
+    // duration picker) and the manual Generate button are GONE from
+    // the UI on André's order — the engine capability stays in code
+    // (GenerationViewModel.generate() is untouched); only the
+    // surface was removed. All feedback below stays detailed.
+
+    /// Build 10: the style sheet — one tap on a style runs the
+    /// whole chain. Plain names, no second screen of options.
+    private var stylePickerSheet: some View {
+        NavigationStack {
+            List(SongStyle.all) { style in
+                Button(style.name) {
+                    showingStylePicker = false
+                    viewModel.createSong(style: style)
+                }
+                .foregroundStyle(.primary)
             }
-            Picker("Duration", selection: $viewModel.durationSeconds) {
-                ForEach(viewModel.durationChoices, id: \.self) { seconds in
-                    Text("\(seconds) s").tag(seconds)
+            .navigationTitle("Pick a style")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { showingStylePicker = false }
                 }
             }
-            .pickerStyle(.segmented)
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    /// Build 10 (engagement): while ACE-Step performs, the written
+    /// song is on screen — title + full lyrics, display only.
+    private func nowCreatingSection(title: String) -> some View {
+        Section("Now creating") {
+            Text("\u{201C}\(title)\u{201D}")
+                .font(.headline)
+            if let lyrics = viewModel.creatingLyrics {
+                Text(lyrics)
+                    .font(.body.monospaced())
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    /// Build 10: My Songs — every created song, newest first,
+    /// tap to play.
+    private var mySongsSection: some View {
+        Section("My songs") {
+            ForEach(viewModel.createdSongs) { song in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(song.displayTitle)
+                            .lineLimit(1)
+                        if let style = song.styleName {
+                            Text(style)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button(player.loadedURL == song.url && player.isPlaying ? "Pause" : "Play") {
+                        if player.loadedURL == song.url {
+                            player.togglePlayPause()
+                        } else {
+                            player.load(url: song.url)
+                            player.togglePlayPause()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -279,14 +452,6 @@ struct ContentView: View {
                 Button("Cancel", role: .destructive) {
                     viewModel.cancelGeneration()
                 }
-            } else {
-                Button("Generate") {
-                    viewModel.generate()
-                }
-                // Build 7: also disabled while a download is active —
-                // a download/repair scan can replace files mid-load
-                // (review F-M2).
-                .disabled(!viewModel.modelsReady || viewModel.isVerifying || viewModel.isDownloading)
             }
 
             // Live readouts — visible for the whole run, so a slow load

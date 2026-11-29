@@ -133,6 +133,7 @@ final class GemmaSongwriter: @unchecked Sendable {
     /// CancellationError when `cancellation` fires).
     func writeSong(
         documentsDirectory: URL,
+        style: SongStyle,
         cancellation: CancellationFlag,
         stage: @escaping @Sendable (String) -> Void
     ) async throws -> WrittenSong {
@@ -155,7 +156,7 @@ final class GemmaSongwriter: @unchecked Sendable {
             return tapCount
         }
         let temperature: Float = [0.85, 0.95, 1.0][variation % 3]
-        let prompt = GemmaPersona.prompt(variation: variation)
+        let prompt = GemmaPersona.prompt(style: style, variation: variation)
 
         let started = Date()
         let sampler = PeakSampler()
@@ -164,6 +165,7 @@ final class GemmaSongwriter: @unchecked Sendable {
         do {
             let song = try await Self.generate(
                 prompt: prompt,
+                instructions: GemmaPersona.instructions(for: style),
                 temperature: temperature,
                 cancellation: cancellation,
                 stage: stage,
@@ -197,6 +199,7 @@ final class GemmaSongwriter: @unchecked Sendable {
     /// Load → generate → parse (one repair retry) → ALWAYS unload.
     private static func generate(
         prompt: String,
+        instructions: String,
         temperature: Float,
         cancellation: CancellationFlag,
         stage: @escaping @Sendable (String) -> Void,
@@ -220,7 +223,7 @@ final class GemmaSongwriter: @unchecked Sendable {
                 func attempt(_ userPrompt: String) async throws -> String {
                     let session = ChatSession(
                         container,
-                        instructions: GemmaPersona.instructions,
+                        instructions: instructions,
                         generateParameters: parameters)
                     var text = ""
                     var chunks = 0
@@ -284,6 +287,7 @@ final class GemmaSongwriter: @unchecked Sendable {
     #else
     private static func generate(
         prompt: String,
+        instructions: String,
         temperature: Float,
         cancellation: CancellationFlag,
         stage: @escaping @Sendable (String) -> Void,

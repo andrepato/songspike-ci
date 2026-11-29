@@ -286,7 +286,30 @@ enum SourceRacer {
             perSource: measured)
         UserDefaults.standard.set(winner.rawValue, forKey: winnerKey)
         UserDefaults.standard.set(result.bytesPerSecond, forKey: winnerSpeedKey)
+        // Build 10 (download detail): persist BOTH sources' measured
+        // probe speeds so the UI can show them side by side, not
+        // just the winner's.
+        for (source, speed) in measured where speed > 0 {
+            UserDefaults.standard.set(speed, forKey: probeSpeedKey(for: source))
+        }
         return result
+    }
+
+    static let probeSpeedHFKey = "downloadProbeSpeedHF"
+    static let probeSpeedMirrorKey = "downloadProbeSpeedMirror"
+
+    static func probeSpeedKey(for source: DownloadSource) -> String {
+        source == .huggingFace ? probeSpeedHFKey : probeSpeedMirrorKey
+    }
+
+    /// The last race's measured probe speed per source in
+    /// bytes/second (-1 = never measured). Honest display only:
+    /// these are the probe's numbers, not a bulk-throughput promise.
+    static func probeSpeeds() -> (hf: Double, mirror: Double) {
+        let defaults = UserDefaults.standard
+        let hf = defaults.object(forKey: probeSpeedHFKey) as? Double ?? -1
+        let mirror = defaults.object(forKey: probeSpeedMirrorKey) as? Double ?? -1
+        return (hf, mirror)
     }
 }
 

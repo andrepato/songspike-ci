@@ -41,7 +41,7 @@ import BackgroundTasks
 /// BackgroundTasks types directly.
 final class DownloadTaskBox: @unchecked Sendable {
     let task: BGContinuedProcessingTask
-    let title: String
+    private(set) var title: String
     private let completeLock = NSLock()
     private var didComplete = false
     private var lastUnits: Int64 = -1
@@ -78,6 +78,19 @@ final class DownloadTaskBox: @unchecked Sendable {
         task.updateTitle(title, subtitle: subtitle)
     }
 
+    /// Build 10 (generation engagement): retitle mid-flight — the
+    /// create chain starts as "Creating a song" and becomes
+    /// "Creating '<title>'" the moment Gemma's writing lands.
+    func retitle(_ newTitle: String) {
+        let subtitle: String? = completeLock.withLock {
+            if didComplete { return nil }
+            title = newTitle
+            return lastSubtitle
+        }
+        guard let subtitle else { return }
+        task.updateTitle(newTitle, subtitle: subtitle)
+    }
+
     /// Idempotent (PersonaSpike build-3 fix): expiration and the
     /// downloaders' finish paths can both reach completion —
     /// setTaskCompleted must be called exactly once per task.
@@ -103,12 +116,18 @@ enum DownloadVisibility {
     static let wildcardID = "com.andrepato.songspike.download.*"
 
     private static let lock = NSLock()
-    private static var box: DownloadTaskBox?
+    // All three statics below are accessed ONLY under `lock`
+    // (every entry point wraps its access in lock.withLock), hence
+    // nonisolated(unsafe) — the same pattern as registeredStorage
+    // below. (CI's Swift 6 strict-concurrency pass flagged these
+    // three on the first BG build; the lock discipline was already
+    // in place.)
+    private nonisolated(unsafe) static var box: DownloadTaskBox?
     /// Which downloaders currently own the visible task
     /// ("bundles" / "gemma"). The system task completes when the
     /// last owner ends.
-    private static var owners: Set<String> = []
-    private static var title = "SongSpike models"
+    private nonisolated(unsafe) static var owners: Set<String> = []
+    private nonisolated(unsafe) static var title = "SongSpike models"
 
     private nonisolated(unsafe) static var registeredStorage = false
     private static let registerLock = NSLock()
@@ -210,6 +229,17 @@ enum DownloadVisibility {
     static func report(owner: String, fraction: Double, subtitle: String) {
         let current = lock.withLock { box }
         current?.report(fraction: fraction, subtitle: subtitle)
+    }
+
+    /// Build 10: retitle the live task (and the stored title a
+    /// later delivery would use) — used by the create chain when
+    /// the written song's title arrives.
+    static func updateTitle(_ newTitle: String) {
+        let current = lock.withLock { () -> DownloadTaskBox? in
+            title = newTitle
+            return box
+        }
+        current?.retitle(newTitle)
     }
 
     /// A download run ended. When the last owner ends, complete

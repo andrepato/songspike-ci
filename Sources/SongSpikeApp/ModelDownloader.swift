@@ -292,6 +292,36 @@ struct DownloadSnapshot: Sendable, Equatable {
         return false
     }
 
+    // Build 10 (download detail): per-file rows, live speed + ETA,
+    // both sources' probe speeds, and per-file verification state.
+    /// One file's row in the detailed download list.
+    struct FileRow: Sendable, Equatable {
+        var name: String
+        /// What the file is, in plain words ("Turbo model", …).
+        var label: String
+        var sizeBytes: Int64
+        var bytesDownloaded: Int64
+        /// downloading / waiting / partial / verifying / verified /
+        /// landed (no published hash to verify against).
+        var state: String
+    }
+    var fileRows: [FileRow] = []
+    /// Smoothed live download speed in bytes/second from the task
+    /// byte counters; -1 while warming up (not enough samples yet).
+    var liveBytesPerSecond: Double = -1
+    /// Estimated seconds remaining at the live speed; -1 while the
+    /// speed is unmeasurable.
+    var etaSeconds: Double = -1
+    /// The last race's measured probe speeds per source (-1 =
+    /// never measured).
+    var probeSpeedHF: Double = -1
+    var probeSpeedMirror: Double = -1
+    /// The file currently being hash-verified, its hash fraction
+    /// (0…1) and how long verification has been running.
+    var verifyingFileName: String?
+    var verifyingFraction: Double = 0
+    var verifyingElapsedSeconds: Double = 0
+
     static let empty = DownloadSnapshot()
 }
 
@@ -435,6 +465,22 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// The most recent race run in this process, for the snapshot's
     /// source + measured-speed display.
     private var lastRace: SourceRaceResult?
+    /// Build 10 (download detail): live-speed sampling for the
+    /// snapshot — last (bytes, time) sample and the smoothed speed
+    /// (bytes/second, -1 = warming up). Guarded by `lock`; updated
+    /// in snapshotLocked from the state's own byte totals, so the
+    /// figure is an honest measurement of bytes landing, never an
+    /// invented number.
+    private var speedSampleBytes: Int64 = -1
+    private var speedSampleAt = Date.distantPast
+    private var liveSpeedBytesPerSecond: Double = -1
+    /// Build 10 (download detail): the file currently being
+    /// SHA-256-verified, its hash fraction and when verification
+    /// started — the verification phase is visible per file.
+    /// Guarded by `lock`.
+    private var validatingFileName: String?
+    private var validatingFraction: Double = 0
+    private var validatingStartedAt: Date?
 
     private let watchdogQueue = DispatchQueue(label: "com.andrepato.songspike.watchdog")
     /// Serial queue for deferred SHA-256 validation (Build 8): the
@@ -904,7 +950,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                     let claimed = hashClaims.insert(claimKey).inserted
                     lock.unlock()
                     if claimed {
-                        let hashOK = ModelIntegrity.sha256Hex(ofFileAt: url) == expected
+                        beginValidatingDisplay(fileName: file.name)
+                        let hashOK = ModelIntegrity.sha256Hex(
+                            ofFileAt: url, progress: validatingProgressHandler()) == expected
+                        endValidatingDisplay()
                         lock.lock()
                         hashClaims.remove(claimKey)
                         if hashOK {
@@ -998,6 +1047,45 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         }
     }
 
+    // MARK: - Verification display (Build 10 detail)
+
+    private func beginValidatingDisplay(fileName: String) {
+        lock.lock()
+        validatingFileName = fileName
+        validatingFraction = 0
+        validatingStartedAt = Date()
+        lock.unlock()
+    }
+
+    private func endValidatingDisplay() {
+        lock.lock()
+        validatingFileName = nil
+        validatingFraction = 0
+        validatingStartedAt = nil
+        lock.unlock()
+    }
+
+    /// Hash-progress closure for one file: updates the snapshot's
+    /// verifying fields and re-emits at most ~1×/s (or per 2% step),
+    /// so the verification phase is visibly alive without flooding
+    /// the UI.
+    private func validatingProgressHandler() -> (Double) -> Void {
+        var lastEmit = Date.distantPast
+        var lastFraction = -1.0
+        return { [weak self] fraction in
+            guard let self else { return }
+            self.lock.lock()
+            self.validatingFraction = fraction
+            self.lock.unlock()
+            if fraction - lastFraction >= 0.02
+                || Date().timeIntervalSince(lastEmit) >= 1 {
+                lastFraction = fraction
+                lastEmit = Date()
+                self.emitSnapshot()
+            }
+        }
+    }
+
     /// Settles one pending file: SHA-256 against the HF-published
     /// hash where one exists (files without one were already
     /// size- and header-checked at landing). Pass → the file is
@@ -1021,7 +1109,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let expected = storedSHA256(tier: tier, repoID: repoID, fileName: fileName)
         var valid = true
         if let expected {
-            valid = ModelIntegrity.sha256Hex(ofFileAt: url) == expected
+            beginValidatingDisplay(fileName: fileName)
+            valid = ModelIntegrity.sha256Hex(
+                ofFileAt: url, progress: validatingProgressHandler()) == expected
+            endValidatingDisplay()
         }
 
         lock.lock()
@@ -2204,6 +2295,70 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             runSource: runSource, lastRace: lastRace)
         snapshot.sourceLabel = sourceDisplay.source.label
         snapshot.sourceBytesPerSecond = sourceDisplay.bytesPerSecond
+        // Build 10 (download detail): both sources' probe speeds,
+        // per-file rows, live speed + ETA, verification visibility.
+        let probes = SourceRacer.probeSpeeds()
+        snapshot.probeSpeedHF = probes.hf
+        snapshot.probeSpeedMirror = probes.mirror
+        var rows: [DownloadSnapshot.FileRow] = []
+        for repoState in tierState.repos {
+            let label = BundleRepo(repoID: repoState.repoID, approxMegabytes: 0).displayName
+            for file in repoState.files {
+                let rowState: String
+                if file.completed {
+                    rowState = file.hashVerified ? "verified" : "landed"
+                } else if file.landedPendingValidation {
+                    rowState = "verifying"
+                } else if running, repoState.repoID == currentRepoID, file.name == currentFileName {
+                    rowState = "downloading"
+                } else if file.bytesDownloaded > 0 {
+                    rowState = "partial"
+                } else {
+                    rowState = "waiting"
+                }
+                rows.append(DownloadSnapshot.FileRow(
+                    name: file.name, label: label,
+                    sizeBytes: file.size,
+                    bytesDownloaded: file.completed ? file.size : file.bytesDownloaded,
+                    state: rowState))
+            }
+        }
+        snapshot.fileRows = rows
+        // Live speed: EMA over the state's own byte totals between
+        // snapshots. Needs two samples ≥0.5 s apart with bytes
+        // actually landing; otherwise the previous figure stands
+        // (or "warming up" before the first measurement).
+        let now = Date()
+        if running {
+            if speedSampleBytes >= 0 {
+                let dt = now.timeIntervalSince(speedSampleAt)
+                let db = downloaded - speedSampleBytes
+                if dt >= 0.5, db > 0 {
+                    let instant = Double(db) / dt
+                    liveSpeedBytesPerSecond = liveSpeedBytesPerSecond > 0
+                        ? 0.5 * liveSpeedBytesPerSecond + 0.5 * instant
+                        : instant
+                    speedSampleBytes = downloaded
+                    speedSampleAt = now
+                }
+            } else {
+                speedSampleBytes = downloaded
+                speedSampleAt = now
+            }
+        } else {
+            speedSampleBytes = -1
+            liveSpeedBytesPerSecond = -1
+        }
+        snapshot.liveBytesPerSecond = liveSpeedBytesPerSecond
+        if liveSpeedBytesPerSecond > 0, total > downloaded {
+            snapshot.etaSeconds = Double(total - downloaded) / liveSpeedBytesPerSecond
+        }
+        if let name = validatingFileName {
+            snapshot.verifyingFileName = name
+            snapshot.verifyingFraction = validatingFraction
+            snapshot.verifyingElapsedSeconds = validatingStartedAt
+                .map { now.timeIntervalSince($0) } ?? 0
+        }
         // Build 8: while a landed file's deferred hash is
         // outstanding the UI's "Verifying model files…" state is
         // the truth — the bytes are here, the file is not complete.

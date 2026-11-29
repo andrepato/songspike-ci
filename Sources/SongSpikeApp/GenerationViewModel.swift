@@ -72,6 +72,20 @@ final class GenerationViewModel: ObservableObject {
     /// A Create tap arrived before the writing model was downloaded:
     /// when its download completes, the chain starts on its own.
     private var awaitingGemmaDownload = false
+    /// Build 10: the style the user picked in the Create sheet —
+    /// the chain's one choice. Remembered across the writing-model
+    /// download auto-continue.
+    private var pendingStyle: SongStyle = .vikingMetal
+    /// Build 10 (generation engagement): the song being created
+    /// right now — title + full lyrics are published the moment
+    /// Gemma's writing lands, so the user reads the song while
+    /// ACE-Step performs it (display only).
+    @Published private(set) var creatingTitle: String?
+    @Published private(set) var creatingLyrics: String?
+    /// Build 10: the created-songs list (My Songs) — every WAV in
+    /// Documents/Outputs, newest first, with its Gemma title from
+    /// the sidecar written at creation time when there is one.
+    @Published private(set) var createdSongs: [CreatedSong] = []
 
     /// True while the background download session has a live run.
     var isDownloading: Bool { downloadSnapshot.isActive }
@@ -127,6 +141,7 @@ final class GenerationViewModel: ObservableObject {
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
         refreshModelsReady()
+        refreshCreatedSongs()
         sampleMemory()
         // Build 5 (fix 1): log the per-app memory limit at launch —
         // footprint + available IS the jetsam limit iOS enforces.
@@ -267,7 +282,7 @@ final class GenerationViewModel: ObservableObject {
                 switch snapshot.status {
                 case .complete:
                     self.awaitingGemmaDownload = false
-                    self.createSong()
+                    self.createSong(style: self.pendingStyle)
                 case .failed(let message):
                     self.awaitingGemmaDownload = false
                     self.errorMessage = message
@@ -456,6 +471,15 @@ final class GenerationViewModel: ObservableObject {
                             }
                             self.stageLabel = beat.stage
                             self.stageFraction = beat.fraction
+                            // Build 10: the create chain's island
+                            // popup follows the engine's stages too
+                            // (fraction only where the engine
+                            // honestly reports one).
+                            if self.isCreatingSong, let fraction = beat.fraction {
+                                DownloadVisibility.report(
+                                    owner: "create", fraction: fraction,
+                                    subtitle: beat.stage)
+                            }
                         }
                     }
                 )
@@ -491,6 +515,9 @@ final class GenerationViewModel: ObservableObject {
             // in-progress snapshot and restore the idle timer.
             inProgress.finish()
             self.endBackgroundDrain()
+            // Build 10: end the create chain's island popup (no-op
+            // for the manual path, which never began one).
+            DownloadVisibility.end(owner: "create", success: outcome == "completed")
             UIApplication.shared.isIdleTimerDisabled = false
             // Build 7: every run row names the effective per-app
             // limit measured at its start and the pinned engine
@@ -507,6 +534,13 @@ final class GenerationViewModel: ObservableObject {
             if let output {
                 lastOutputURL = output.wavURL
                 lastMetadataSummary = output.metadataSummary
+                // Build 10: a Gemma-created song gets a title
+                // sidecar so the My Songs list can name it; the
+                // list refreshes either way.
+                if let title = self.creatingTitle {
+                    Self.writeSongSidecar(title: title, style: self.pendingStyle.name, wavURL: output.wavURL)
+                }
+                self.refreshCreatedSongs()
             }
 
             // Log every run — completed, failed or cancelled.
@@ -547,11 +581,13 @@ final class GenerationViewModel: ObservableObject {
 
     // MARK: - Gemma one-button creation (Build 9)
 
-    /// One tap: (download the writing model if needed →) Gemma
-    /// writes a brand-new song → Gemma unloads → ACE-Step performs
-    /// it. No form, no fields, no choices — the writing is steered
-    /// by the fixed Astrid persona preset with per-tap variation.
-    func createSong() {
+    /// One tap on a style: (download the writing model if needed →)
+    /// Gemma writes a brand-new song in that style → Gemma unloads
+    /// → ACE-Step performs it. The style is the ONLY choice (Build
+    /// 10); everything else stays automatic — per-tap variation
+    /// rotates mood/theme inside the style.
+    func createSong(style: SongStyle) {
+        pendingStyle = style
         guard !isGenerating, !isCreatingSong else { return }
         guard !downloadSnapshot.isActive, !downloadSnapshot.isValidating else {
             errorMessage = "Wait for the model download / verification to finish first."
@@ -580,20 +616,33 @@ final class GenerationViewModel: ObservableObject {
             gemmaDownloader.start()
             return
         }
-        runGemmaChain()
+        runGemmaChain(style: style)
     }
 
-    private func runGemmaChain() {
+    private func runGemmaChain(style: SongStyle) {
         isCreatingSong = true
         lastSongTitle = nil
+        creatingTitle = nil
+        creatingLyrics = nil
         let started = Date()
         let limitAtStartMB = beginRunSetup(stage: "Writing song…", started: started)
         let documents = documentsDirectory
         let cancellation = self.cancellation
+        // Build 10: the island popup covers the whole create chain
+        // (André's rule: every long process). It starts as
+        // "Creating a song" and retitles to the song's title the
+        // moment the writing lands. Expiry only detaches the
+        // system task — the chain itself stays governed by the
+        // engine's existing lifecycle (the Build 7 background
+        // drain stops generation cleanly at a checkpoint).
+        DownloadVisibility.begin(
+            owner: "create", title: "Creating a song",
+            subtitle: "Writing the song…")
         Task {
             do {
                 let written = try await songwriter.writeSong(
                     documentsDirectory: documents,
+                    style: style,
                     cancellation: cancellation,
                     stage: { [weak self] label in
                         Task { @MainActor in
@@ -602,11 +651,17 @@ final class GenerationViewModel: ObservableObject {
                     })
                 // Gemma has fully unloaded inside writeSong — hand
                 // its caption + lyrics to the ordinary engine phase.
+                // Build 10 (engagement): publish title + lyrics NOW
+                // so the user reads the song while it is performed,
+                // and retitle the island popup with the song title.
                 self.lastSongTitle = written.title
+                self.creatingTitle = written.title
+                self.creatingLyrics = written.lyrics
+                DownloadVisibility.updateTitle("Creating \u{201C}\(written.title)\u{201D}")
                 self.runEnginePhase(
                     caption: written.caption,
                     lyrics: written.lyrics,
-                    extraNotes: "Written by Gemma 3 4B — \u{201C}\(written.title)\u{201D}.",
+                    extraNotes: "Written by \(GemmaBundle.displayName) (\(style.name)) — \u{201C}\(written.title)\u{201D}.",
                     started: started,
                     limitAtStartMB: limitAtStartMB)
             } catch is CancellationError {
@@ -627,6 +682,9 @@ final class GenerationViewModel: ObservableObject {
         sampleMemory()
         inProgress.finish()
         endBackgroundDrain()
+        // Build 10: the create chain's island popup ends with it
+        // (no-op when no task was ever delivered).
+        DownloadVisibility.end(owner: "create", success: false)
         UIApplication.shared.isIdleTimerDisabled = false
         elapsedSeconds = Date().timeIntervalSince(started)
         stageLabel = message == nil ? "Cancelled" : "Failed"
@@ -645,6 +703,68 @@ final class GenerationViewModel: ObservableObject {
     func copyMeasurementRow() {
         guard let row = lastMeasurementRow else { return }
         UIPasteboard.general.string = row
+    }
+
+    // MARK: - Created songs (Build 10)
+
+    /// One entry in the My Songs list.
+    struct CreatedSong: Identifiable, Equatable {
+        var id: URL { url }
+        var url: URL
+        /// Gemma title from the sidecar, when the song was created
+        /// by the Create chain and carries one.
+        var title: String?
+        var styleName: String?
+        var createdAt: Date
+        var displayTitle: String { title ?? url.deletingPathExtension().lastPathComponent }
+    }
+
+    /// Rebuilds the list from Documents/Outputs: every WAV, newest
+    /// first, with its sidecar title/style when present. Songs from
+    /// before Build 10 have no sidecar and list by file name.
+    func refreshCreatedSongs() {
+        let directory = outputsDirectory
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        createdSongs = entries
+            .filter { $0.pathExtension.lowercased() == "wav" }
+            .map { url in
+                let sidecar = Self.readSongSidecar(wavURL: url)
+                let modified = (try? url.resourceValues(
+                    forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                return CreatedSong(
+                    url: url,
+                    title: sidecar?.title,
+                    styleName: sidecar?.style,
+                    createdAt: modified ?? .distantPast)
+            }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
+
+    private static func sidecarURL(for wavURL: URL) -> URL {
+        wavURL.deletingPathExtension().appendingPathExtension("song.json")
+    }
+
+    private static func writeSongSidecar(title: String, style: String, wavURL: URL) {
+        let fields: [String: Any] = [
+            "title": title,
+            "style": style,
+            "createdAt": ISO8601DateFormatter().string(from: Date()),
+        ]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: fields, options: [.sortedKeys]) else { return }
+        try? data.write(to: sidecarURL(for: wavURL), options: [.atomic])
+    }
+
+    private static func readSongSidecar(wavURL: URL) -> (title: String, style: String?)? {
+        guard let data = try? Data(contentsOf: sidecarURL(for: wavURL)),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let fields = object as? [String: Any],
+              let title = fields["title"] as? String else {
+            return nil
+        }
+        return (title, fields["style"] as? String)
     }
 
     // MARK: - Launch breadcrumb + background drain (Build 7)

@@ -24,8 +24,8 @@ import Foundation
 /// `ModelDownloader`: the ACE-Step path is proven across eight
 /// builds and this feature must not be able to break it. The file
 /// list, byte sizes and SHA-256 hashes below were verified live
-/// against the Hugging Face API on 2026-11-28 (repo revision
-/// 4f665a4c50ecfe4ecdc34056ab52fe3e3c4abf9e) — pinned in code, so a
+/// against the Hugging Face API on 2026-11-29 (repo revision
+/// 2d44e83dc9e80843d22fb941d3d699a0b1351aa6) — pinned in code, so a
 /// silent upstream change fails the hash check instead of being
 /// trusted.
 ///
@@ -36,11 +36,23 @@ import Foundation
 /// override), the snapshot shows winner + measured speed, and
 /// resume data is source-bound exactly as in `ModelDownloader`.
 /// The pinned hashes below are verified regardless of source.
+/// Build 10: the songwriting model is now the SMALLEST Gemma text
+/// model published as MLX 4-bit by mlx-community —
+/// `gemma-3-1b-it-4bit` (~772 MB total vs the 4B's 2.6 GB; André's
+/// order: smaller download, less memory, doubly so on iPhone). It
+/// is the same `gemma3_text` architecture (Gemma3ForCausalLM) the
+/// pinned mlx-swift-lm stack already loads for the 4B text model,
+/// so the load path is unchanged — only the catalogue moved. The
+/// file list, sizes and SHA-256 below were verified live against
+/// the Hugging Face API on 2026-11-29 (repo revision
+/// 2d44e83dc9e80843d22fb941d3d699a0b1351aa6). A device that already
+/// downloaded the 4B keeps those files untouched and unused — the
+/// 1B lives in its own folder; nothing is deleted.
 enum GemmaBundle {
-    static let repoID = "mlx-community/gemma-3-text-4b-it-4bit"
-    static let revision = "4f665a4c50ecfe4ecdc34056ab52fe3e3c4abf9e"
+    static let repoID = "mlx-community/gemma-3-1b-it-4bit"
+    static let revision = "2d44e83dc9e80843d22fb941d3d699a0b1351aa6"
     /// Human label used in the writing-run log.
-    static let displayName = "Gemma 3 4B IT (MLX 4-bit)"
+    static let displayName = "Gemma 3 1B IT (MLX 4-bit)"
 
     struct File: Sendable, Equatable {
         var name: String
@@ -48,30 +60,38 @@ enum GemmaBundle {
         /// HF-published LFS SHA-256; nil for small non-LFS files
         /// (size check only, same as the bundle repos' metadata).
         var sha256: String?
+        /// Plain-words label for the detailed download list.
+        var label: String {
+            if name == "model.safetensors" { return "Gemma weights" }
+            if name.hasPrefix("tokenizer") || name == "special_tokens_map.json" {
+                return "Tokenizer"
+            }
+            return "Model config"
+        }
     }
 
     /// Download order: everything the MLX loader + tokenizer need.
     /// (.gitattributes / README.md are not model files and are not
-    /// fetched.) The 2.56 GB weights file goes last so all small
+    /// fetched.) The 733 MB weights file goes last so all small
     /// files are settled before the long transfer.
     static let files: [File] = [
-        File(name: "config.json", size: 928, sha256: nil),
+        File(name: "config.json", size: 1_098, sha256: nil),
         File(name: "added_tokens.json", size: 35, sha256: nil),
         File(name: "special_tokens_map.json", size: 662, sha256: nil),
+        File(name: "model.safetensors.index.json", size: 50_542, sha256: nil),
         File(name: "tokenizer_config.json", size: 1_156_999, sha256: nil),
-        File(name: "model.safetensors.index.json", size: 79_914, sha256: nil),
         File(name: "tokenizer.model", size: 4_689_074,
              sha256: "1299c11d7cf632ef3b4e11937501358ada021bbdf7c47638d13c0ee982f2e79c"),
         File(name: "tokenizer.json", size: 33_384_568,
              sha256: "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795"),
-        File(name: "model.safetensors", size: 2_560_876_251,
-             sha256: "4992b5af91dcece8eb3911dd02c4196a7bb88c5379918f19a0b1e1be93f64ac6"),
+        File(name: "model.safetensors", size: 732_577_304,
+             sha256: "229f1dfe07d60d4af01e7b2e356b3d33f00c2c1c1b02394d7b3a70e6700405de"),
     ]
 
     static var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 
     static var directory: URL {
-        ModelBundles.modelsDirectory.appendingPathComponent("gemma-3-text-4b-it-4bit", isDirectory: true)
+        ModelBundles.modelsDirectory.appendingPathComponent("gemma-3-1b-it-4bit", isDirectory: true)
     }
 
     /// Build 10: the file's URL on the given download source (the
@@ -118,6 +138,24 @@ struct GemmaDownloadSnapshot: Sendable, Equatable {
     /// same display contract as the bundle downloader's snapshot.
     var sourceLabel: String = ""
     var sourceBytesPerSecond: Double = -1
+
+    // Build 10 (download detail): same detail contract as the
+    // bundle downloader's snapshot.
+    struct FileRow: Sendable, Equatable {
+        var name: String
+        var label: String
+        var sizeBytes: Int64
+        var bytesDownloaded: Int64
+        var state: String
+    }
+    var fileRows: [FileRow] = []
+    var liveBytesPerSecond: Double = -1
+    var etaSeconds: Double = -1
+    var probeSpeedHF: Double = -1
+    var probeSpeedMirror: Double = -1
+    var verifyingFileName: String?
+    var verifyingFraction: Double = 0
+    var verifyingElapsedSeconds: Double = 0
 
     var isActive: Bool { status == .downloading || status == .validating }
     var overallFraction: Double {
@@ -192,6 +230,15 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     // source + measured-speed display.
     private var runSource: DownloadSource?
     private var lastRace: SourceRaceResult?
+    // Build 10 (download detail): live-speed sampling + per-file
+    // verification display, same pattern as ModelDownloader.
+    // Guarded by `lock`.
+    private var speedSampleBytes: Int64 = -1
+    private var speedSampleAt = Date.distantPast
+    private var liveSpeedBytesPerSecond: Double = -1
+    private var validatingFileName: String?
+    private var validatingFraction: Double = 0
+    private var validatingStartedAt: Date?
     private var watchdogTimer: DispatchSourceTimer?
     private let watchdogQueue = DispatchQueue(label: "com.andrepato.songspike.gemma.watchdog")
     private let validationQueue = DispatchQueue(label: "com.andrepato.songspike.gemma.validation")
@@ -390,7 +437,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
     }
 
-    /// Build 10: race the sources (probe = the 2.56 GB weights
+    /// Build 10: race the sources (probe = the 733 MB weights
     /// file, ranged), then create the run's first task from the
     /// winner. The probe is the only delay before the first task —
     /// a few MB, time-boxed. A manual override skips the race.
@@ -612,6 +659,11 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             return
         }
         validating = true
+        // Build 10 (download detail): name the file being verified
+        // so the snapshot can show the phase per file.
+        validatingFileName = fileName
+        validatingFraction = 0
+        validatingStartedAt = Date()
         lock.unlock()
         emitSnapshot()
         validationQueue.async { [weak self] in
@@ -622,10 +674,25 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 ok = ModelIntegrity.validateSafetensorsHeader(at: url)
             }
             if ok, let expected = GemmaBundle.files.first(where: { $0.name == fileName })?.sha256 {
-                ok = ModelIntegrity.sha256Hex(ofFileAt: url) == expected
+                var lastEmit = Date.distantPast
+                var lastFraction = -1.0
+                ok = ModelIntegrity.sha256Hex(ofFileAt: url, progress: { fraction in
+                    self.lock.lock()
+                    self.validatingFraction = fraction
+                    self.lock.unlock()
+                    if fraction - lastFraction >= 0.02
+                        || Date().timeIntervalSince(lastEmit) >= 1 {
+                        lastFraction = fraction
+                        lastEmit = Date()
+                        self.emitSnapshot()
+                    }
+                }) == expected
             }
             self.lock.lock()
             self.validating = false
+            self.validatingFileName = nil
+            self.validatingFraction = 0
+            self.validatingStartedAt = nil
             if let index = self.state.files.firstIndex(where: { $0.name == fileName }) {
                 if ok {
                     self.state.files[index].completed = true
@@ -765,6 +832,66 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             runSource: runSource, lastRace: lastRace)
         snapshot.sourceLabel = sourceDisplay.source.label
         snapshot.sourceBytesPerSecond = sourceDisplay.bytesPerSecond
+        // Build 10 (download detail): probe speeds for both
+        // sources, per-file rows, live speed + ETA, verification.
+        let probes = SourceRacer.probeSpeeds()
+        snapshot.probeSpeedHF = probes.hf
+        snapshot.probeSpeedMirror = probes.mirror
+        var rows: [GemmaDownloadSnapshot.FileRow] = []
+        for spec in GemmaBundle.files {
+            let fileState = state.files.first(where: { $0.name == spec.name })
+            let rowState: String
+            if let fileState, fileState.completed {
+                rowState = fileState.hashVerified ? "verified" : "landed"
+            } else if validating, validatingFileName == spec.name {
+                rowState = "verifying"
+            } else if running, currentFileName == spec.name {
+                rowState = "downloading"
+            } else if let fileState, fileState.bytesDownloaded > 0 {
+                rowState = "partial"
+            } else {
+                rowState = "waiting"
+            }
+            rows.append(GemmaDownloadSnapshot.FileRow(
+                name: spec.name, label: spec.label,
+                sizeBytes: spec.size,
+                bytesDownloaded: fileState?.completed == true
+                    ? spec.size : (fileState?.bytesDownloaded ?? 0),
+                state: rowState))
+        }
+        snapshot.fileRows = rows
+        let now = Date()
+        if running {
+            if speedSampleBytes >= 0 {
+                let dt = now.timeIntervalSince(speedSampleAt)
+                let db = downloaded - speedSampleBytes
+                if dt >= 0.5, db > 0 {
+                    let instant = Double(db) / dt
+                    liveSpeedBytesPerSecond = liveSpeedBytesPerSecond > 0
+                        ? 0.5 * liveSpeedBytesPerSecond + 0.5 * instant
+                        : instant
+                    speedSampleBytes = downloaded
+                    speedSampleAt = now
+                }
+            } else {
+                speedSampleBytes = downloaded
+                speedSampleAt = now
+            }
+        } else {
+            speedSampleBytes = -1
+            liveSpeedBytesPerSecond = -1
+        }
+        snapshot.liveBytesPerSecond = liveSpeedBytesPerSecond
+        if liveSpeedBytesPerSecond > 0, GemmaBundle.totalBytes > downloaded {
+            snapshot.etaSeconds = Double(GemmaBundle.totalBytes - downloaded)
+                / liveSpeedBytesPerSecond
+        }
+        if let name = validatingFileName {
+            snapshot.verifyingFileName = name
+            snapshot.verifyingFraction = validatingFraction
+            snapshot.verifyingElapsedSeconds = validatingStartedAt
+                .map { now.timeIntervalSince($0) } ?? 0
+        }
         snapshot.fileName = currentFileName
         if let currentFileName,
            let file = GemmaBundle.files.first(where: { $0.name == currentFileName }),
@@ -845,7 +972,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         emitSnapshot()
         // advance() routes this landed file through validation and
         // then chains the next file's task; only the small files
-        // ever precede another task, and the 2.56 GB weights file
+        // ever precede another task, and the 733 MB weights file
         // is last, so validation never holds a long chain open.
         advance(session: session)
     }

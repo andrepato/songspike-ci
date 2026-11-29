@@ -109,6 +109,30 @@ check("persona prompts vary", prompt0 != prompt1)
 check("persona prompt has format", prompt0.contains("TITLE:") && prompt0.contains("STYLE:") && prompt0.contains("LYRICS:"))
 check("repair prompt enforces format", GemmaPersona.repairPrompt.contains("TITLE:"))
 
+// 9. Build 10 styles: the catalogue carries André's set, the
+//    Viking Metal style prompt IS the original Astrid prompt, and
+//    every other style's prompt names the style, carries its
+//    caption tags and the exact format block.
+check("style catalogue has 15 styles", SongStyle.all.count == 15)
+check("first style is Viking Metal", SongStyle.all.first?.name == "Viking Metal")
+check("style names unique", Set(SongStyle.all.map(\.name)).count == SongStyle.all.count)
+check("viking prompt is the astrid prompt",
+      GemmaPersona.prompt(style: .vikingMetal, variation: 3) == GemmaPersona.prompt(variation: 3))
+check("viking instructions are the astrid preset",
+      GemmaPersona.instructions(for: .vikingMetal) == GemmaPersona.instructions)
+for style in SongStyle.all where style.name != "Viking Metal" {
+    let p = GemmaPersona.prompt(style: style, variation: 0)
+    check("prompt names style \(style.name)", p.contains(style.name))
+    check("prompt carries tags \(style.name)", p.contains(style.captionTags))
+    check("prompt has format \(style.name)",
+          p.contains("TITLE:") && p.contains("STYLE:") && p.contains("LYRICS:"))
+    check("instructions yield persona \(style.name)",
+          GemmaPersona.instructions(for: style).contains(style.name))
+    check("style themes rotate \(style.name)",
+          GemmaPersona.prompt(style: style, variation: 0)
+            != GemmaPersona.prompt(style: style, variation: 1))
+}
+
 if failures > 0 {
     print("\(failures) FAILURE(S)")
     exit(1)

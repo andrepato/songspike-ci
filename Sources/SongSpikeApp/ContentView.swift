@@ -22,6 +22,18 @@ struct ContentView: View {
                             .foregroundStyle(.red)
                     }
                 }
+                if let interruptedDownloadNotes = viewModel.interruptedDownloadNotes {
+                    // Build 10: the previous process died during a
+                    // download — shown at launch like the killed
+                    // run, in orange: the persisted state proves the
+                    // interruption, not its cause (crash vs jetsam
+                    // vs force-quit is MetricKit's call).
+                    Section("Previous download was interrupted") {
+                        Text(interruptedDownloadNotes)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
                 songSection
                 runSection
                 if viewModel.lastOutputURL != nil {
@@ -85,6 +97,14 @@ struct ContentView: View {
             // and changing it mid-verify races the scan. Disabled in
             // both states.
             .disabled(viewModel.isGenerating || viewModel.isVerifying)
+            // Build 10: fastest-source racing — Auto measures both
+            // sources on this device and downloads from the winner;
+            // or pin a source. Applies to the next file downloaded.
+            Picker("Download source", selection: $viewModel.sourcePreference) {
+                ForEach(DownloadSourcePreference.allCases, id: \.self) { preference in
+                    Text(preference.label).tag(preference)
+                }
+            }
         }
     }
 
@@ -149,6 +169,16 @@ struct ContentView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+            if !snapshot.sourceLabel.isEmpty {
+                // Build 10: which source is feeding this download,
+                // and its measured speed when a race has run.
+                Text("Source: \(snapshot.sourceLabel)"
+                    + (snapshot.sourceBytesPerSecond > 0
+                        ? " — \(SourceRaceResult.formatSpeed(snapshot.sourceBytesPerSecond))"
+                        : ""))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             if snapshot.status == .downloading {
                 Text("Continues in the background if you leave the app. "
                     + "If a download stops, the reason appears here and "
@@ -194,6 +224,14 @@ struct ContentView: View {
                     Text("\(Int(viewModel.gemmaSnapshot.overallFraction * 100))% — "
                         + "\(Self.formatBytes(viewModel.gemmaSnapshot.bytesDownloaded)) of \(Self.formatBytes(viewModel.gemmaSnapshot.bytesTotal))")
                         .font(.footnote)
+                    if !viewModel.gemmaSnapshot.sourceLabel.isEmpty {
+                        Text("Source: \(viewModel.gemmaSnapshot.sourceLabel)"
+                            + (viewModel.gemmaSnapshot.sourceBytesPerSecond > 0
+                                ? " — \(SourceRaceResult.formatSpeed(viewModel.gemmaSnapshot.sourceBytesPerSecond))"
+                                : ""))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     Text("Continues in the background if you leave the app. "
                         + "Your song starts automatically when the download finishes.")
                         .font(.footnote)

@@ -26,6 +26,18 @@ final class GenerationViewModel: ObservableObject {
         + "Sing for the fallen, sing for the free,\n"
         + "Valhalla is calling me."
     @Published var durationSeconds: Int = 60
+    /// Build 10: download source preference — Auto races
+    /// huggingface.co vs hf-mirror.com by measured on-device
+    /// throughput; the other two pin a source. Persisted by
+    /// SourceRacer; changing it pokes both downloaders so the next
+    /// task created uses the new source.
+    @Published var sourcePreference: DownloadSourcePreference = SourceRacer.preference() {
+        didSet {
+            SourceRacer.setPreference(sourcePreference)
+            ModelDownloader.shared.noteSourcePreferenceChanged()
+            GemmaDownloader.shared.noteSourcePreferenceChanged()
+        }
+    }
     @Published var tier: PlannerTier = .int8 {
         didSet {
             refreshModelsReady()
@@ -81,6 +93,13 @@ final class GenerationViewModel: ObservableObject {
     /// Build 5/6 wrote the row to runs.csv/json but never showed it —
     /// a crashed run was invisible in the UI (review F-H2).
     @Published private(set) var killedRunNotes: String?
+    /// Build 10: the previous process died during a DOWNLOAD —
+    /// André's Build 9 "silently crashes while downloading" left
+    /// no evidence because the Build 7 diagnostics only arm around
+    /// generation. Captured by both downloaders from their
+    /// persisted state at init; also recorded to
+    /// Documents/download-deaths.jsonl.
+    @Published private(set) var interruptedDownloadNotes: String?
 
     let durationChoices = [30, 60, 180]
 
@@ -164,6 +183,17 @@ final class GenerationViewModel: ObservableObject {
                 self.killedRunNotes = numbered.notes
                 self.lastMeasurementRow = RunLogger.measurementRow(numbered)
             }
+        }
+        // Build 10: surface a previous process death during a
+        // download (either downloader), captured at their init
+        // from persisted state — the download-phase counterpart of
+        // the killed-run row above.
+        let downloadDeathNotes = [
+            downloader.previousInterruptionNote,
+            gemmaDownloader.previousInterruptionNote,
+        ].compactMap { $0 }
+        if !downloadDeathNotes.isEmpty {
+            interruptedDownloadNotes = downloadDeathNotes.joined(separator: "\n")
         }
         // Build 7 (lifecycle, review fix 5): stop on ENTERING THE
         // BACKGROUND, not on resign-active. Build 5/6 stopped on

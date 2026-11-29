@@ -28,6 +28,14 @@ import Foundation
 /// 4f665a4c50ecfe4ecdc34056ab52fe3e3c4abf9e) — pinned in code, so a
 /// silent upstream change fails the hash check instead of being
 /// trusted.
+///
+/// Build 10: downloads race huggingface.co vs hf-mirror.com like
+/// the bundle downloader (`DownloadSource.swift`) — the run starts
+/// by probing both sources with a ranged sample of the weights
+/// file, tasks are created from the measured winner (or the manual
+/// override), the snapshot shows winner + measured speed, and
+/// resume data is source-bound exactly as in `ModelDownloader`.
+/// The pinned hashes below are verified regardless of source.
 enum GemmaBundle {
     static let repoID = "mlx-community/gemma-3-text-4b-it-4bit"
     static let revision = "4f665a4c50ecfe4ecdc34056ab52fe3e3c4abf9e"
@@ -66,8 +74,14 @@ enum GemmaBundle {
         ModelBundles.modelsDirectory.appendingPathComponent("gemma-3-text-4b-it-4bit", isDirectory: true)
     }
 
-    static func downloadURL(for file: File) -> URL {
-        URL(string: "https://huggingface.co/\(repoID)/resolve/main/\(file.name)")!
+    /// Build 10: the file's URL on the given download source (the
+    /// race winner / override) — the mirror serves identical paths.
+    /// Failable like the underlying construction (Build 10 crash
+    /// hardening): the pre-Build 10 code force-unwrapped a raw
+    /// `URL(string:)` here; a nil now surfaces as the run's plain
+    /// failure instead of a trap.
+    static func downloadURL(for file: File, source: DownloadSource) -> URL? {
+        source.fileURL(repoID: repoID, file: file.name)
     }
 
     /// Downloaded = marker present AND the weights file is on disk
@@ -99,6 +113,11 @@ struct GemmaDownloadSnapshot: Sendable, Equatable {
     var bytesTotal: Int64 = GemmaBundle.totalBytes
     var fileName: String?
     var fileFraction: Double = 0
+    /// Build 10: the effective download source's label and its
+    /// measured speed in bytes/second (-1 while unmeasured) —
+    /// same display contract as the bundle downloader's snapshot.
+    var sourceLabel: String = ""
+    var sourceBytesPerSecond: Double = -1
 
     var isActive: Bool { status == .downloading || status == .validating }
     var overallFraction: Double {
@@ -117,6 +136,13 @@ private struct GemmaFileState: Codable, Sendable {
     var hashVerified: Bool = false
     var bytesDownloaded: Int64 = 0
     var resumeData: Data?
+    /// Build 10: the download source of the most recent task for
+    /// this file. Resume data is bound to its source's URL; on a
+    /// source switch it is discarded and the file restarts from
+    /// the current source. Optional, so pre-Build 10 state files
+    /// (whose tasks only ever came from huggingface.co) decode
+    /// unchanged.
+    var downloadSource: String? = nil
 }
 
 private struct GemmaStateFile: Codable, Sendable {
@@ -161,9 +187,20 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private var lastPersistAt = Date.distantPast
     private var lastProgressAt = Date.distantPast
     private var lastObservedTaskBytes: Int64 = -1
+    // Build 10 state: the source this run downloads from (race
+    // winner / override) and the latest race, for the snapshot's
+    // source + measured-speed display.
+    private var runSource: DownloadSource?
+    private var lastRace: SourceRaceResult?
     private var watchdogTimer: DispatchSourceTimer?
     private let watchdogQueue = DispatchQueue(label: "com.andrepato.songspike.gemma.watchdog")
     private let validationQueue = DispatchQueue(label: "com.andrepato.songspike.gemma.validation")
+
+    /// Build 10: set at init when the previous process died
+    /// mid-download (see `capturePreviousDownloadDeath`); surfaced
+    /// in the UI at launch and recorded to
+    /// Documents/download-deaths.jsonl. Nil on a clean start.
+    private(set) var previousInterruptionNote: String?
 
     override init() {
         state = Self.loadState() ?? GemmaStateFile(
@@ -179,6 +216,30 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                     ?? GemmaFileState(name: file.name)
             }
         }
+        capturePreviousDownloadDeath()
+    }
+
+    /// Download-death evidence (Build 10): the persisted
+    /// `wasActive` flag is set when a user-started run begins and
+    /// cleared only by `finishRun` — if it is still set at init
+    /// with files incomplete, the previous process vanished
+    /// mid-download (crash, jetsam, force-quit or system
+    /// termination) without ever reaching a stop path. The Build 7
+    /// generation diagnostics never armed during downloads, so
+    /// this is the first evidence a download-phase death leaves.
+    private func capturePreviousDownloadDeath() {
+        guard state.wasActive,
+              state.files.contains(where: { !$0.completed }) else {
+            return
+        }
+        let done = state.files.filter { $0.completed }.count
+        let note = "The app closed or was killed during the last writing-model "
+            + "download (\(done) of \(state.files.count) files complete). "
+            + "It resumes from the saved state — no files were lost."
+        previousInterruptionNote = note
+        DownloadDeathRecorder.record(
+            downloader: "GemmaDownloader",
+            detail: "wasActive still set at launch; \(note)")
     }
 
     // MARK: - Paths
@@ -284,7 +345,90 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
         emitSnapshot()
         startWatchdog()
-        advance(session: session)
+        resolveSourceThenAdvance(session: session)
+    }
+
+    // MARK: - Source racing (Build 10)
+
+    /// The source new tasks use: manual override, then this run's
+    /// race winner, then the persisted winner, then huggingface.co.
+    private func currentRunSource() -> DownloadSource {
+        if let forced = SourceRacer.preference().forcedSource {
+            return forced
+        }
+        lock.lock()
+        let resolved = runSource
+        lock.unlock()
+        return resolved ?? SourceRacer.activeSource()
+    }
+
+    /// Synchronous locked race-result store (NSLock is
+    /// unavailable in async contexts — the Build 7 lesson).
+    private func storeRaceResult(_ result: SourceRaceResult) {
+        lock.lock()
+        runSource = result.source
+        lastRace = result
+        lock.unlock()
+    }
+
+    /// Build 10: race the sources (probe = the 2.56 GB weights
+    /// file, ranged), then create the run's first task from the
+    /// winner. The probe is the only delay before the first task —
+    /// a few MB, time-boxed. A manual override skips the race.
+    private func resolveSourceThenAdvance(session: URLSession) {
+        if let forced = SourceRacer.preference().forcedSource {
+            lock.lock()
+            runSource = forced
+            lock.unlock()
+            advance(session: session)
+            return
+        }
+        let weights = GemmaBundle.files.last
+        let sample = SourceRacer.SampleFile(
+            repoID: GemmaBundle.repoID,
+            name: weights?.name ?? "model.safetensors",
+            size: weights?.size ?? -1)
+        Task {
+            let result = await SourceRacer.race(sample: sample)
+            self.storeRaceResult(result)
+            self.emitSnapshot()
+            self.advance(session: session)
+        }
+    }
+
+    /// The user changed the source preference in the download UI:
+    /// a pinned source applies to the next task created; switching
+    /// back to Auto re-races (the next advance uses the winner).
+    /// Hash-verified files are never affected.
+    func noteSourcePreferenceChanged() {
+        if let forced = SourceRacer.preference().forcedSource {
+            lock.lock()
+            runSource = forced
+            lock.unlock()
+            emitSnapshot()
+            return
+        }
+        lock.lock()
+        runSource = nil
+        let active = running
+        lock.unlock()
+        emitSnapshot()
+        if active {
+            // Re-race in the background and store the winner; the
+            // in-flight task keeps its source, and the next file's
+            // task (created when this one lands) uses the winner.
+            // Deliberately NOT advance(): a task is already running.
+            let weights = GemmaBundle.files.last
+            let sample = SourceRacer.SampleFile(
+                repoID: GemmaBundle.repoID,
+                name: weights?.name ?? "model.safetensors",
+                size: weights?.size ?? -1)
+            Task {
+                let result = await SourceRacer.race(sample: sample)
+                self.storeRaceResult(result)
+                self.emitSnapshot()
+            }
+        }
     }
 
     /// Launch/background-relaunch re-attach: adopts a still-running
@@ -307,10 +451,17 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                !isRunning {
                 // Adopt: mark the run live and track the task; its
                 // delegate callbacks land in this process now.
+                // Build 10: the adopted task keeps its own source;
+                // the run source for NEW tasks is whatever source
+                // that task was created from, else the persisted
+                // winner / override.
                 self.lock.lock()
                 self.running = true
                 self.currentTask = live
                 self.currentFileName = live.taskDescription
+                self.runSource = DownloadSource.source(
+                    for: live.originalRequest?.url ?? live.currentRequest?.url)
+                    ?? SourceRacer.activeSource()
                 self.lastProgressAt = Date()
                 self.lock.unlock()
                 self.startWatchdog()
@@ -386,15 +537,39 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             return
         }
         let resumeData = nextState.resumeData
+        let resumeSourceRaw = nextState.downloadSource
+        lock.unlock()
+
+        // Build 10: create the task from the run's source. Resume
+        // data is bound to its source's URL — on a source switch it
+        // is discarded and the file restarts from the current
+        // source (hash-verified files are never affected).
+        let source = currentRunSource()
+        let canResume = (resumeData.map { !$0.isEmpty } ?? false)
+            && SourceRacer.canUseResume(
+                resumeSourceRaw: resumeSourceRaw, current: source)
+        lock.lock()
+        if let index = state.files.firstIndex(where: { $0.name == file.name }) {
+            state.files[index].downloadSource = source.rawValue
+            if state.files[index].resumeData != nil && !canResume {
+                state.files[index].resumeData = nil
+                state.files[index].bytesDownloaded = 0
+            }
+            persistLocked()
+        }
         lock.unlock()
 
         try? FileManager.default.createDirectory(
             at: GemmaBundle.directory, withIntermediateDirectories: true)
         let task: URLSessionDownloadTask
-        if let resumeData, !resumeData.isEmpty {
+        if canResume, let resumeData {
             task = session.downloadTask(withResumeData: resumeData)
+        } else if let url = GemmaBundle.downloadURL(for: file, source: source) {
+            task = session.downloadTask(with: url)
         } else {
-            task = session.downloadTask(with: GemmaBundle.downloadURL(for: file))
+            finishRun(success: false,
+                      message: "Could not build the download address for \(file.name).")
+            return
         }
         task.taskDescription = file.name
         lock.lock()
@@ -562,6 +737,11 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 : fileState.bytesDownloaded
         }
         snapshot.bytesDownloaded = downloaded
+        // Build 10: effective source + measured speed for the UI.
+        let sourceDisplay = SourceRacer.displayState(
+            runSource: runSource, lastRace: lastRace)
+        snapshot.sourceLabel = sourceDisplay.source.label
+        snapshot.sourceBytesPerSecond = sourceDisplay.bytesPerSecond
         snapshot.fileName = currentFileName
         if let currentFileName,
            let file = GemmaBundle.files.first(where: { $0.name == currentFileName }),

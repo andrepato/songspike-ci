@@ -47,7 +47,13 @@ enum ModelBundles {
     /// The adapter resolves the four per-bundle URLs from this root
     /// (verified against the engine source 2026-11-16).
     static var modelsDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        // Build 10 crash hardening: was a bare `[0]` subscript on
+        // the FileManager URL list — non-empty on any real iOS
+        // install, but a trap is the wrong failure mode for a
+        // download-path accessor used by every bundle operation.
+        let base = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("Models", isDirectory: true)
     }
 
@@ -143,6 +149,13 @@ struct FileDownloadState: Codable, Sendable {
     /// failed (base64 in the JSON via Data's default Codable). A file
     /// with resume data resumes mid-file; without it, it restarts.
     var resumeData: Data?
+    /// Build 10: the download source (DownloadSource rawValue) of
+    /// the most recent task created for this file. Resume data is
+    /// bound to its source's URL, so on a source switch the stale
+    /// data is discarded and the file restarts from the current
+    /// source (`SourceRacer.canUseResume`). Nil = pre-Build 10
+    /// state, whose tasks only ever came from huggingface.co.
+    var downloadSource: String? = nil
     /// Build 8: the file has landed on disk and passed the size and
     /// structural (safetensors header) checks, but its SHA-256 has
     /// NOT been verified yet. The completion path defers the hash so
@@ -179,6 +192,7 @@ struct FileDownloadState: Codable, Sendable {
         case name, size, completed, bytesDownloaded, resumeData
         case sha256, hashVerified, integrityFailures
         case landedPendingValidation
+        case downloadSource
     }
 
     init(name: String, size: Int64 = -1) {
@@ -197,6 +211,7 @@ struct FileDownloadState: Codable, Sendable {
         hashVerified = try container.decodeIfPresent(Bool.self, forKey: .hashVerified) ?? false
         integrityFailures = try container.decodeIfPresent(Int.self, forKey: .integrityFailures) ?? 0
         landedPendingValidation = try container.decodeIfPresent(Bool.self, forKey: .landedPendingValidation) ?? false
+        downloadSource = try container.decodeIfPresent(String.self, forKey: .downloadSource)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -210,6 +225,7 @@ struct FileDownloadState: Codable, Sendable {
         try container.encode(hashVerified, forKey: .hashVerified)
         try container.encode(integrityFailures, forKey: .integrityFailures)
         try container.encode(landedPendingValidation, forKey: .landedPendingValidation)
+        try container.encodeIfPresent(downloadSource, forKey: .downloadSource)
     }
 }
 
@@ -262,6 +278,13 @@ struct DownloadSnapshot: Sendable, Equatable {
     /// checks on every completed safetensors plus one-off SHA-256
     /// verification of never-verified files (Build 4).
     var isValidating: Bool = false
+    /// Build 10: the effective download source's label
+    /// ("huggingface.co" / "hf-mirror.com") — the race winner, the
+    /// persisted winner across relaunches, or the manual override.
+    var sourceLabel: String = ""
+    /// Build 10: the measured speed of `sourceLabel` in
+    /// bytes/second; -1 while unmeasured.
+    var sourceBytesPerSecond: Double = -1
 
     /// True when the run stopped on an error (status carries why).
     var isFailed: Bool {
@@ -313,6 +336,18 @@ struct DownloadSnapshot: Sendable, Equatable {
 ///   deleted, invalidated and re-downloaded by the normal flow,
 ///   storage gate included. `repairFile(tier:fileName:)` is the
 ///   manual single-file repair behind the UI's Repair button.
+///
+/// Build 10 adds fastest-source racing (André found HF direct
+/// super slow): at run start the sources huggingface.co and
+/// hf-mirror.com are raced with a real ranged sample download
+/// (`DownloadSource.swift`, ported from PersonaSpike); the run's
+/// plan fetch and file tasks all use the measured winner, the
+/// snapshot shows the winner + its measured speed, and a manual
+/// Auto / Hugging Face / Mirror override lives in the models
+/// section. Resume data is source-bound: on a source switch the
+/// stale data is discarded and the file restarts from the current
+/// source — hash-verified files are never re-downloaded over a
+/// source change, because the hash, not the source, decides.
 ///
 /// Concurrency: all mutable state is guarded by `lock`; delegate
 /// callbacks arrive on a serial queue; the UI handlers are @Sendable
@@ -391,6 +426,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// delegate callback landed in this process yet (relaunch case).
     private var lastObservedTaskBytes: Int64 = -1
     private var lastObservedTaskIdentifier: Int?
+    // Build 10 state
+    /// The source this run downloads from: set by the run-start
+    /// race (or the manual override), read by every task creation.
+    /// Nil until resolved — task creation then falls back to the
+    /// persisted winner / override / huggingface.co.
+    private var runSource: DownloadSource?
+    /// The most recent race run in this process, for the snapshot's
+    /// source + measured-speed display.
+    private var lastRace: SourceRaceResult?
 
     private let watchdogQueue = DispatchQueue(label: "com.andrepato.songspike.watchdog")
     /// Serial queue for deferred SHA-256 validation (Build 8): the
@@ -402,6 +446,47 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     override init() {
         persisted = Self.loadPersistedState() ?? DownloadStateFile()
         super.init()
+        capturePreviousDownloadDeath()
+    }
+
+    // MARK: - Download-death evidence (Build 10)
+
+    /// UserDefaults flag set while a bundle download run is active
+    /// and cleared on EVERY orderly stop path (finish, failure,
+    /// space block). If it is still set when a new process loads
+    /// the persisted state, the previous process vanished mid-run
+    /// — crash, jetsam, force-quit or system termination — with no
+    /// error shown, which is exactly André's Build 9 report.
+    private static let runActiveDefaultsKey = "bundleDownloadRunActive"
+
+    /// Set at init when the previous process died mid-download;
+    /// surfaced in the UI at launch and recorded to
+    /// Documents/download-deaths.jsonl. Nil on a clean start.
+    private(set) var previousInterruptionNote: String?
+
+    private func capturePreviousDownloadDeath() {
+        guard UserDefaults.standard.bool(forKey: Self.runActiveDefaultsKey),
+              let activeRaw = persisted.activeTier,
+              let tierState = persisted.tiers[activeRaw],
+              tierState.repos.contains(where: {
+                  $0.files.contains { !$0.completed }
+              })
+        else { return }
+        let done = tierState.repos.reduce(0) {
+            $0 + $1.files.filter { $0.completed }.count
+        }
+        let total = tierState.repos.reduce(0) { $0 + $1.files.count }
+        let note = "The app closed or was killed during the last bundle "
+            + "download (\(done) of \(total) files complete). It resumed "
+            + "from the saved state — no files were lost."
+        previousInterruptionNote = note
+        DownloadDeathRecorder.record(
+            downloader: "ModelDownloader",
+            detail: "run-active flag still set at launch; \(note)")
+    }
+
+    private static func setRunActiveFlag(_ active: Bool) {
+        UserDefaults.standard.set(active, forKey: runActiveDefaultsKey)
     }
 
     // MARK: - Public entry points
@@ -486,18 +571,31 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentTier = tier
         lastProgressAt = Date()
         lock.unlock()
+        // Build 10: mark the run active for download-death
+        // detection — cleared on every orderly stop path.
+        Self.setRunActiveFlag(true)
         emitSnapshot()
         if refreshInBackground {
             proceedWithRun(session: session, notify: notify)
             Task {
+                // Build 10: race the sources first, so the plan
+                // refresh below and every task created from here on
+                // use the measured winner. The first task was already
+                // created/adopted above from the persisted winner —
+                // the probe never delays it.
+                await self.resolveRunSource()
                 await self.refreshPlanAndValidate(tier: tier)
             }
         } else if hasPersistedPlan(tier: tier) {
             proceedWithRun(session: session, notify: notify)
         } else {
             Task {
+                // Build 10: race BEFORE the first-ever plan fetch,
+                // so the plan and the files come from the same
+                // (fastest measured) source.
+                await self.resolveRunSource()
                 do {
-                    try await self.buildPlan(tier: tier)
+                    try await self.buildPlan(tier: tier, source: self.currentRunSource())
                 } catch {
                     self.finishRun(with: .failure(error))
                     return
@@ -505,6 +603,103 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 self.validateCompletedFiles(tier: tier)
                 self.proceedWithRun(session: session, notify: notify)
             }
+        }
+    }
+
+    // MARK: - Source racing (Build 10)
+
+    /// The source new tasks for this run use: the manual override
+    /// first, then this run's race winner, then the persisted
+    /// winner, then huggingface.co.
+    private func currentRunSource() -> DownloadSource {
+        if let forced = SourceRacer.preference().forcedSource {
+            return forced
+        }
+        lock.lock()
+        let resolved = runSource
+        lock.unlock()
+        return resolved ?? SourceRacer.activeSource()
+    }
+
+    /// Synchronous locked stores (NSLock is unavailable in async
+    /// contexts — the Build 7 lesson, applied to the race paths).
+    private func setRunSource(_ source: DownloadSource) {
+        lock.lock()
+        runSource = source
+        lock.unlock()
+    }
+
+    private func storeRaceResult(_ result: SourceRaceResult) {
+        lock.lock()
+        runSource = result.source
+        lastRace = result
+        lock.unlock()
+    }
+
+    /// Runs the source race for the active tier and stores the
+    /// winner as the run source. With a manual override there is
+    /// nothing to measure — the pinned source applies at once.
+    private func resolveRunSource() async {
+        if let forced = SourceRacer.preference().forcedSource {
+            setRunSource(forced)
+            emitSnapshot()
+            return
+        }
+        guard let sample = probeSample() else { return }
+        let result = await SourceRacer.race(sample: sample)
+        storeRaceResult(result)
+        emitSnapshot()
+    }
+
+    /// The race's probe sample: the largest file still to download
+    /// in the persisted plan. Before any plan exists (first-ever
+    /// download), the first repo's weights file stands in — the
+    /// probe is a ranged request, and if that name ever stopped
+    /// resolving, both probes fail by measurement and the race
+    /// keeps the huggingface.co default.
+    private func probeSample() -> SourceRacer.SampleFile? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let tier = currentTier else { return nil }
+        var candidates: [SourceRacer.SampleFile] = []
+        if let tierState = persisted.tiers[tier.rawValue] {
+            for repoState in tierState.repos {
+                for file in repoState.files
+                where !file.completed && !file.landedPendingValidation {
+                    candidates.append(SourceRacer.SampleFile(
+                        repoID: repoState.repoID, name: file.name, size: file.size))
+                }
+            }
+        }
+        if let sample = SourceRacer.probeSample(from: candidates) {
+            return sample
+        }
+        guard let firstRepo = ModelBundles.repos(for: tier).first else { return nil }
+        return SourceRacer.SampleFile(
+            repoID: firstRepo.repoID, name: "model.safetensors", size: -1)
+    }
+
+    /// The user changed the source preference (Auto / Hugging Face
+    /// / Mirror) in the download UI. A pinned source applies to the
+    /// next task created; switching back to Auto re-races while a
+    /// run is active. Hash-verified files are never affected, and a
+    /// pending file whose resume data belongs to the old source
+    /// restarts clean from the new one (see `beginFile`).
+    func noteSourcePreferenceChanged() {
+        if let forced = SourceRacer.preference().forcedSource {
+            lock.lock()
+            runSource = forced
+            lock.unlock()
+            emitSnapshot()
+            return
+        }
+        lock.lock()
+        runSource = nil
+        let active = running
+        lock.unlock()
+        emitSnapshot()
+        if active {
+            Task { await self.resolveRunSource() }
         }
     }
 
@@ -522,7 +717,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // network buildPlan, so Generate stays gated for the whole
         // window in which the scan could still delete files.
         setValidating(true)
-        try? await buildPlan(tier: tier)
+        try? await buildPlan(tier: tier, source: currentRunSource())
         let invalidated = validateCompletedFiles(tier: tier)
         if isRunActive(tier: tier) {
             if let session {
@@ -568,7 +763,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             // Build 7 (review fix 6): validating from the very start
             // of the scan, including the network buildPlan window.
             self.setValidating(true)
-            try? await self.buildPlan(tier: tier)
+            try? await self.buildPlan(tier: tier, source: SourceRacer.activeSource())
             let invalidated = self.validateCompletedFiles(tier: tier)
             guard !invalidated.isEmpty else {
                 self.emitSnapshot()
@@ -1020,6 +1215,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lastCapacityCheckAt = Date()
         let handler = finishedHandler
         lock.unlock()
+        Self.setRunActiveFlag(false)
         stopWatchdog()
         emitSnapshot()
         if notify && wasRunning {
@@ -1143,11 +1339,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// what is actually on disk (this is also the Build 1 migration:
     /// files Build 1 completed are recognised by size and not fetched
     /// again).
-    private func buildPlan(tier: PlannerTier) async throws {
+    private func buildPlan(tier: PlannerTier, source: DownloadSource) async throws {
         for repo in ModelBundles.repos(for: tier) {
             let fetched: [FileDownloadState]
             do {
-                fetched = try await fetchFileList(repoID: repo.repoID)
+                fetched = try await fetchFileList(repoID: repo.repoID, source: source)
             } catch {
                 if hasStoredRepo(tier: tier, repoID: repo.repoID) { continue }
                 throw error
@@ -1251,7 +1447,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// model.safetensors, config.json, silence_latent.safetensors;
     /// planners + text encoder: + tokenizer.json; VAE: model +
     /// config; plus each repo's small metadata files.
-    private func fetchFileList(repoID: String) async throws -> [FileDownloadState] {
+    private func fetchFileList(repoID: String, source: DownloadSource) async throws -> [FileDownloadState] {
         // NOTE (Build 8): this still uses the foreground
         // URLSession.shared — deliberately. Since Build 8 it runs
         // either opportunistically in the background (plan refresh,
@@ -1261,7 +1457,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // actual defect; a background-session data task for a tiny
         // JSON fetch would add a second session + delegate surface
         // for no behavioural gain.
-        guard let url = URL(string: "https://huggingface.co/api/models/\(repoID)?blobs=true") else {
+        // Build 10: the fetch goes to the run's chosen source, so a
+        // run's plan and its files come from the same source (the
+        // mirror serves the identical blobs API).
+        guard let url = source.planURL(repoID: repoID) else {
             throw ModelDownloaderError.fileListFailed(repoID: repoID, underlying: "bad URL")
         }
         do {
@@ -1303,7 +1502,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 }
                 return
             }
-            let expectedURL = Self.downloadURL(repoID: next.repo.repoID, file: next.file.name)
+            // Build 10: a live task may have been created from
+            // either source (the winner can change between runs),
+            // so URL adoption matching accepts both sources' URLs.
+            // The taskDescription match below stays primary — it is
+            // source-independent.
+            let expectedURLs = DownloadSource.allCases.compactMap {
+                $0.fileURL(repoID: next.repo.repoID, file: next.file.name)
+            }
             let expectedDescription = "\(next.repo.repoID)/\(next.file.name)"
             let downloads = tasks.compactMap { $0 as? URLSessionDownloadTask }
             // Adoption matching (Build 8): taskDescription first
@@ -1318,7 +1524,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             // alongside the live one).
             let live = downloads.first(where: { $0.taskDescription == expectedDescription })
                 ?? downloads.first(where: {
-                    $0.originalRequest?.url == expectedURL || $0.currentRequest?.url == expectedURL
+                    guard let url = $0.originalRequest?.url ?? $0.currentRequest?.url else {
+                        return false
+                    }
+                    return expectedURLs.contains(url)
                 })
                 ?? (downloads.count == 1 ? downloads[0] : nil)
             if let live {
@@ -1359,10 +1568,30 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // earlier files download; never start a file the device
         // cannot hold the rest of.
         guard checkSpaceGate(tier: tier, notify: true) else { return }
+        // Build 10: the task is created from the run's source.
+        // Resume data is bound to the source URL it was captured
+        // from — usable only when the source is unchanged; on a
+        // source switch it is discarded and the file restarts from
+        // the current source (completed files are unaffected: the
+        // hash, not the source, decides what counts as downloaded).
+        let source = currentRunSource()
+        let canResume = (file.resumeData.map { !$0.isEmpty } ?? false)
+            && SourceRacer.canUseResume(
+                resumeSourceRaw: file.downloadSource, current: source)
+        lock.lock()
+        updateFileLocked(tier: tier, repoID: repo.repoID, fileName: file.name) { state in
+            state.downloadSource = source.rawValue
+            if state.resumeData != nil && !canResume {
+                state.resumeData = nil
+                state.bytesDownloaded = 0
+            }
+        }
+        persistLocked()
+        lock.unlock()
         let task: URLSessionDownloadTask
-        if let resumeData = file.resumeData, !resumeData.isEmpty {
+        if canResume, let resumeData = file.resumeData {
             task = session.downloadTask(withResumeData: resumeData)
-        } else if let url = Self.downloadURL(repoID: repo.repoID, file: file.name) {
+        } else if let url = source.fileURL(repoID: repo.repoID, file: file.name) {
             task = session.downloadTask(with: url)
         } else {
             finishRun(with: .failure(
@@ -1440,6 +1669,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let handler = finishedHandler
         let tier = currentTier
         lock.unlock()
+        Self.setRunActiveFlag(false)
         stopWatchdog()
         if case .success = result, let tier {
             refreshMarkers(tier: tier)
@@ -1753,7 +1983,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 guard let tier = PlannerTier(rawValue: tierRaw) else { continue }
                 for repoState in tierState.repos {
                     for file in repoState.files where !file.completed {
-                        if Self.downloadURL(repoID: repoState.repoID, file: file.name) == url {
+                        // Build 10: tasks may come from either
+                        // source — match both sources' URLs.
+                        if DownloadSource.allCases.contains(where: {
+                            $0.fileURL(repoID: repoState.repoID, file: file.name) == url
+                        }) {
                             return FileMatch(tier: tier, repoID: repoState.repoID, fileName: file.name)
                         }
                     }
@@ -1925,6 +2159,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         snapshot.bytesDownloaded = downloaded
         snapshot.filesTotal = filesTotal
         snapshot.filesCompleted = filesCompleted
+        // Build 10: the effective source + its measured speed for
+        // the UI (race winner / persisted winner / override).
+        let sourceDisplay = SourceRacer.displayState(
+            runSource: runSource, lastRace: lastRace)
+        snapshot.sourceLabel = sourceDisplay.source.label
+        snapshot.sourceBytesPerSecond = sourceDisplay.bytesPerSecond
         // Build 8: while a landed file's deferred hash is
         // outstanding the UI's "Verifying model files…" state is
         // the truth — the bytes are here, the file is not complete.
@@ -1977,10 +2217,6 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     }
 
     // MARK: - Files / persistence
-
-    private static func downloadURL(repoID: String, file: String) -> URL? {
-        URL(string: "https://huggingface.co/\(repoID)/resolve/main/\(file)")
-    }
 
     private static func fileSize(at url: URL) -> Int64? {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),

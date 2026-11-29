@@ -19,6 +19,16 @@ final class SpikeAppDelegate: NSObject, UIApplicationDelegate {
         #if canImport(MetricKit)
         MetricKitReporter.shared.register()
         #endif
+        // Build 10: register the BGContinuedProcessingTask launch
+        // handler FIRST, during launch, before anything can submit
+        // — the PersonaSpike rule (registration is launch-only;
+        // submitting an unregistered identifier aborts the process
+        // in a scheduler assertion). The task is the visible
+        // download layer (system pill / Dynamic Island); the
+        // background URLSession below stays the transfer layer.
+        #if canImport(BackgroundTasks)
+        DownloadVisibility.registerHandler()
+        #endif
         // Build 8: re-attach the model downloader at the app-delegate
         // level, not only from the SwiftUI view model. When iOS
         // relaunches the app in the background to deliver download

@@ -521,6 +521,22 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         persistLocked()
         lock.unlock()
         activateRun(tier: tier, notify: true, refreshInBackground: hasPersistedPlan(tier: tier))
+        #if canImport(UIKit)
+        // Build 10: this is the user-initiated entry (Download /
+        // Repair taps) — submit the visible continued-processing
+        // task. Restore/repair-scan activations deliberately do
+        // not submit (no user action, possibly a background wake).
+        DownloadVisibility.begin(
+            owner: "bundles", title: "SongSpike models", subtitle: "Starting…")
+        #endif
+    }
+
+    /// Synchronous locked accessor for the BG task's launch
+    /// handler: is a bundle download run active right now?
+    func isRunActive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
     }
 
     /// Launch-time restore: re-attaches to the background session and,
@@ -1218,6 +1234,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         Self.setRunActiveFlag(false)
         stopWatchdog()
         emitSnapshot()
+        #if canImport(UIKit)
+        if wasRunning {
+            DownloadVisibility.end(owner: "bundles", success: false)
+        }
+        #endif
         if notify && wasRunning {
             handler?(.failure(ModelDownloaderError.insufficientSpace(
                 neededBytes: neededBytes, availableBytes: availableBytes)))
@@ -1675,6 +1696,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             refreshMarkers(tier: tier)
         }
         emitSnapshot()
+        #if canImport(UIKit)
+        // Build 10: the visible task ends with the run (the last
+        // owner's end completes it; see DownloadVisibility).
+        if wasRunning {
+            let succeeded: Bool = { if case .success = result { return true }; return false }()
+            DownloadVisibility.end(owner: "bundles", success: succeeded)
+        }
+        #endif
         if wasRunning {
             handler?(result)
         }
@@ -2106,6 +2135,16 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let snapshot = snapshotLocked()
         lock.unlock()
         handler?(snapshot)
+        #if canImport(UIKit)
+        // Build 10: forward progress to the visible continued-
+        // processing task (the box throttles to ~1 report/s).
+        if snapshot.isActive {
+            DownloadVisibility.report(
+                owner: "bundles",
+                fraction: snapshot.overallFraction,
+                subtitle: snapshot.fileName ?? snapshot.repoLabel ?? "Downloading…")
+        }
+        #endif
     }
 
     /// Keeps the snapshot's free-space figure fresh (checked at most

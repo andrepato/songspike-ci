@@ -302,9 +302,20 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
 
     // MARK: - Public entry points
 
+    /// Synchronous locked accessor for the BG task's launch
+    /// handler: is a Gemma download run active right now?
+    func isRunActive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
+
     /// Starts (or resumes) the Gemma download. Safe to call while a
     /// run is active — it just re-emits the snapshot.
-    func start() {
+    /// `userInitiated` distinguishes a Create tap (submits the
+    /// visible continued-processing task) from restore()'s
+    /// auto-resume (never submits — no user action).
+    func start(userInitiated: Bool = true) {
         let session = ensureSession()
         lock.lock()
         if running {
@@ -345,6 +356,14 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
         emitSnapshot()
         startWatchdog()
+        #if canImport(UIKit)
+        if userInitiated {
+            // Build 10: submit the visible continued-processing
+            // task (Create tap). See DownloadVisibility.
+            DownloadVisibility.begin(
+                owner: "gemma", title: "SongSpike writing model", subtitle: "Starting…")
+        }
+        #endif
         resolveSourceThenAdvance(session: session)
     }
 
@@ -469,7 +488,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 return
             }
             if wasActive && !isRunning {
-                self.start()
+                self.start(userInitiated: false)
             } else {
                 self.emitSnapshot()
             }
@@ -659,6 +678,10 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             writeMarkerIfSettled()
         }
         emitSnapshot()
+        #if canImport(UIKit)
+        // Build 10: the visible task ends with the run.
+        DownloadVisibility.end(owner: "gemma", success: success)
+        #endif
         if success {
             handler?(.success(()))
         } else {
@@ -752,6 +775,16 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let handler = snapshotHandler
         lock.unlock()
         handler?(snapshot)
+        #if canImport(UIKit)
+        // Build 10: forward progress to the visible continued-
+        // processing task (the box throttles to ~1 report/s).
+        if snapshot.isActive {
+            DownloadVisibility.report(
+                owner: "gemma",
+                fraction: snapshot.overallFraction,
+                subtitle: snapshot.fileName ?? "Writing model")
+        }
+        #endif
     }
 
     // MARK: - URLSessionDownloadDelegate

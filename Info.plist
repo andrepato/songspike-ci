@@ -22,9 +22,6 @@
 	<string>1</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<!-- Build 7 (evidence reachability): expose the Documents folder
-	     (run logs, killed-run rows, MetricKit payloads, mlx-last-error)
-	     in the Files app / Finder on TestFlight installs. -->
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
@@ -55,6 +52,15 @@
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.andrepato.songspike.download</string>
+		<string>com.andrepato.songspike.download.*</string>
 	</array>
 </dict>
 </plist>

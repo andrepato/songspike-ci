@@ -247,11 +247,25 @@ final class GenerationViewModel: ObservableObject {
         downloader.onSnapshot = { [weak self] snapshot in
             Task { @MainActor in
                 guard let self else { return }
-                self.downloadSnapshot = snapshot
-                // Refresh on every snapshot (Build 4): a repair scan
-                // can REMOVE a repo's .complete marker, and readiness
-                // must drop the moment it does.
-                self.refreshModelsReady()
+                // Build 10 (synthesis fix 5): publish only on
+                // CHANGE (the snapshot is Equatable) and derive
+                // readiness from the snapshot itself — Build 9
+                // re-assigned + re-ran filesystem readiness checks
+                // (fileExists per repo) on the main thread for
+                // every progress tick. The disk check still runs
+                // at launch and on tier change, and readiness drops
+                // the moment a snapshot stops reporting complete
+                // for the selected tier.
+                if snapshot != self.downloadSnapshot {
+                    self.downloadSnapshot = snapshot
+                    if snapshot.tierRawValue == self.tier.rawValue {
+                        // The snapshot's .complete is derived from
+                        // the same per-file state the markers mirror
+                        // (all files completed, none pending), so it
+                        // tracks scan invalidations too.
+                        self.modelsReady = snapshot.status == .complete
+                    }
+                }
                 if snapshot.status == .complete {
                     self.corruptFileName = nil
                 }
@@ -276,8 +290,11 @@ final class GenerationViewModel: ObservableObject {
         gemmaDownloader.onSnapshot = { [weak self] snapshot in
             Task { @MainActor in
                 guard let self else { return }
-                self.gemmaSnapshot = snapshot
-                self.gemmaReady = GemmaBundle.isDownloaded
+                // Build 10 (synthesis fix 5): change-only publish.
+                if snapshot != self.gemmaSnapshot {
+                    self.gemmaSnapshot = snapshot
+                    self.gemmaReady = GemmaBundle.isDownloaded
+                }
                 guard self.awaitingGemmaDownload else { return }
                 switch snapshot.status {
                 case .complete:
@@ -370,6 +387,14 @@ final class GenerationViewModel: ObservableObject {
         // disabled in these states; this guard is the backstop.
         guard !downloadSnapshot.isActive, !downloadSnapshot.isValidating else {
             errorMessage = "Wait for the model download / verification to finish before generating."
+            return
+        }
+        // Build 10 (synthesis fix F19): the same gate for the
+        // Gemma side — generation must not start while the writing
+        // model is downloading or being hash-verified (its files
+        // can be deleted/replaced by a failed validation).
+        guard !gemmaSnapshot.isActive else {
+            errorMessage = "Wait for the writing-model download / verification to finish before generating."
             return
         }
         guard modelsReady else {
@@ -591,6 +616,19 @@ final class GenerationViewModel: ObservableObject {
         guard !isGenerating, !isCreatingSong else { return }
         guard !downloadSnapshot.isActive, !downloadSnapshot.isValidating else {
             errorMessage = "Wait for the model download / verification to finish first."
+            return
+        }
+        // Build 10 (synthesis fix F19): while the writing model is
+        // itself downloading or being verified, don't start (and
+        // don't restart its download) — the chain continues on its
+        // own when the download completes if a tap is waiting.
+        if gemmaSnapshot.isActive {
+            if !GemmaBundle.isDownloaded {
+                awaitingGemmaDownload = true
+                errorMessage = nil
+            } else {
+                errorMessage = "The writing model is being verified — one moment."
+            }
             return
         }
         guard modelsReady else {

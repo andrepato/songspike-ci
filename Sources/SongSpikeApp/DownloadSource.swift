@@ -39,21 +39,27 @@ enum DownloadSource: String, CaseIterable, Sendable {
     /// trap mid-download. URLComponents percent-encodes the path;
     /// for the plain ASCII names these repos actually use, the
     /// resulting URL is identical to the old string construction.
-    func fileURL(repoID: String, file: String) -> URL? {
+    /// Build 10 (synthesis fix 9): every URL is pinned to a repo
+    /// revision (`resolve/<commit>/…`) — an unpinned `main` URL
+    /// means an upstream change guarantees a hash mismatch AFTER
+    /// gigabytes have downloaded. The mirror serves the identical
+    /// pinned paths.
+    func fileURL(repoID: String, revision: String, file: String) -> URL? {
         var components = URLComponents()
         components.scheme = "https"
         components.host = host
-        components.path = "/\(repoID)/resolve/main/\(file)"
+        components.path = "/\(repoID)/resolve/\(revision)/\(file)"
         return components.url
     }
 
-    /// The blobs-API plan endpoint for a repo — a run's plan fetch
-    /// and its file downloads use the SAME chosen source.
-    func planURL(repoID: String) -> URL? {
+    /// The blobs-API plan endpoint for a repo, pinned to the same
+    /// revision — a run's plan fetch and its file downloads use the
+    /// SAME chosen source AND revision.
+    func planURL(repoID: String, revision: String) -> URL? {
         var components = URLComponents()
         components.scheme = "https"
         components.host = host
-        components.path = "/api/models/\(repoID)"
+        components.path = "/api/models/\(repoID)/revision/\(revision)"
         components.queryItems = [URLQueryItem(name: "blobs", value: "true")]
         return components.url
     }
@@ -131,6 +137,8 @@ enum SourceRacer {
 
     struct SampleFile: Sendable, Equatable {
         var repoID: String
+        /// Pinned revision the probe downloads from (fix 9).
+        var revision: String
         var name: String
         /// Planned byte size; -1 while unknown.
         var size: Int64
@@ -273,7 +281,7 @@ enum SourceRacer {
         }
         var measured: [DownloadSource: Double] = [:]
         for source in DownloadSource.allCases {
-            if let url = source.fileURL(repoID: sample.repoID, file: sample.name) {
+            if let url = source.fileURL(repoID: sample.repoID, revision: sample.revision, file: sample.name) {
                 measured[source] = await probe(url: url)
             } else {
                 measured[source] = -1
@@ -357,3 +365,4 @@ enum DownloadDeathRecorder {
         }
     }
 }
+

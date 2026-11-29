@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// One Hugging Face bundle repo the engine loads. Every tier needs four:
 /// the turbo DiT, one planner, the text encoder and the VAE
@@ -21,6 +24,10 @@ struct BundleRepo: Sendable, Equatable {
         repoID.split(separator: "/").last.map(String.init) ?? repoID
     }
 
+    /// Build 10 (synthesis fix 9): the pinned HF revision every
+    /// download URL for this repo uses.
+    var revision: String { ModelBundles.revision(for: repoID) }
+
     /// Plain-words label for the download UI ("what is downloading").
     var displayName: String {
         if repoID.contains("turbo") { return "Turbo model" }
@@ -32,6 +39,27 @@ struct BundleRepo: Sendable, Equatable {
 }
 
 enum ModelBundles {
+    /// Build 10 (synthesis fix 9): pinned revisions for every
+    /// bundle repo, verified live against the HF API on
+    /// 2026-11-29. Downloads and plan fetches use
+    /// `resolve/<revision>/…` — never a moving `main`.
+    static func revision(for repoID: String) -> String {
+        switch repoID {
+        case "mlx-community/ACE-Step-1.5-turbo-bf16":
+            return "017ae1ba083087d8ac3770d0b7d9e30fe9fc1081"
+        case "mlx-community/ACE-Step-1.5-planner-1.7B-8bit":
+            return "1589858f8a022a81adeb37b19fe67e489dd54f32"
+        case "mlx-community/ACE-Step-1.5-planner-1.7B-4bit":
+            return "a952692042badfc224f41e07769e204c425c58a4"
+        case "mlx-community/ACE-Step-1.5-text-encoder-bf16":
+            return "e765a284adc856556bc66b4f58cbec11ef088e3d"
+        case "mlx-community/ACE-Step-1.5-vae-fp32":
+            return "6c44ae6694bf4611f1bf3f5a495f59ab20b8172a"
+        default:
+            return "main"
+        }
+    }
+
     static func repos(for tier: PlannerTier) -> [BundleRepo] {
         [
             BundleRepo(repoID: "mlx-community/ACE-Step-1.5-turbo-bf16", approxMegabytes: 4_500),
@@ -321,6 +349,9 @@ struct DownloadSnapshot: Sendable, Equatable {
     var verifyingFileName: String?
     var verifyingFraction: Double = 0
     var verifyingElapsedSeconds: Double = 0
+    /// Build 10 (synthesis fix 10): the last state-persistence
+    /// failure, shown in the UI instead of swallowed.
+    var persistenceError: String?
 
     static let empty = DownloadSnapshot()
 }
@@ -483,11 +514,29 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private var validatingStartedAt: Date?
 
     private let watchdogQueue = DispatchQueue(label: "com.andrepato.songspike.watchdog")
-    /// Serial queue for deferred SHA-256 validation (Build 8): the
-    /// hash of a landed file runs here, never on the download
-    /// delegate queue, so chaining the next background task is never
-    /// blocked behind hashing gigabytes.
-    private let validationQueue = DispatchQueue(label: "com.andrepato.songspike.validation")
+    // Build 10 (synthesis fix 1): the Build 8 validation queue is
+    // gone — deferred validation and the scan both route through
+    // the shared serial .utility HashScheduler now.
+    /// Build 10 (synthesis fix 4): tasks created UP FRONT for the
+    /// run's remaining files, keyed "repoID/name" — created in the
+    /// foreground at run start, resumed one at a time as files
+    /// land, so background wakes never create (discretionary)
+    /// tasks; they only move/record files and resume the next
+    /// pre-created task. Guarded by `lock`.
+    private var fileTasks: [String: URLSessionDownloadTask] = [:]
+    /// Build 10 (synthesis fix 2): last watchdog tick, for
+    /// suspension-gap detection. Guarded by `lock`.
+    private var lastWatchdogTickAt = Date.distantPast
+    /// Build 10 (synthesis fix 5): progress-snapshot throttle.
+    /// Guarded by `lock`.
+    private var lastSnapshotEmitAt = Date.distantPast
+    /// Build 10 (synthesis fix 10): the last persistence failure,
+    /// surfaced in the snapshot instead of being `try?`-swallowed.
+    /// Guarded by `lock`.
+    private var persistenceError: String?
+    /// True while this downloader has marked a transfer active
+    /// with TransferActivity (balanced begin/end). Guarded by `lock`.
+    private var transferMarked = false
 
     override init() {
         persisted = Self.loadPersistedState() ?? DownloadStateFile()
@@ -522,13 +571,40 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             $0 + $1.files.filter { $0.completed }.count
         }
         let total = tierState.repos.reduce(0) { $0 + $1.files.count }
-        let note = "The app closed or was killed during the last bundle "
+        var note = "The app closed or was killed during the last bundle "
             + "download (\(done) of \(total) files complete). It resumed "
             + "from the saved state — no files were lost."
+        // Build 10 (synthesis fix 11): the breadcrumb names where
+        // it died — stage, file, memory and thermal state — the
+        // detail that separates a hash-phase jetsam from a
+        // transfer-phase one.
+        if let crumb = DownloadBreadcrumb.read(), crumb.downloader == "bundles" {
+            note += " Last stage: \(crumb.stage)"
+                + (crumb.fileName.map { " (\($0))" } ?? "")
+                + ", memory \(crumb.footprintMB) MB, thermal \(crumb.thermal)."
+        }
         previousInterruptionNote = note
         DownloadDeathRecorder.record(
             downloader: "ModelDownloader",
             detail: "run-active flag still set at launch; \(note)")
+        DownloadBreadcrumb.clear()
+    }
+
+    /// Writes this downloader's download-in-progress breadcrumb
+    /// (synthesis fix 11). Called at run start and on each file
+    /// begin; cleared on every orderly stop.
+    private func writeDownloadBreadcrumb(stage: String, fileName: String?) {
+        lock.lock()
+        guard running else {
+            lock.unlock()
+            return
+        }
+        let bytes = persisted.tiers[currentTier?.rawValue ?? ""].map { tierState in
+            tierState.repos.reduce(Int64(0)) { $0 + $1.files.reduce(Int64(0)) { $0 + $1.bytesDownloaded } }
+        } ?? 0
+        lock.unlock()
+        DownloadBreadcrumb.write(
+            downloader: "bundles", stage: stage, fileName: fileName, bytes: bytes)
     }
 
     private static func setRunActiveFlag(_ active: Bool) {
@@ -636,6 +712,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // Build 10: mark the run active for download-death
         // detection — cleared on every orderly stop path.
         Self.setRunActiveFlag(true)
+        writeDownloadBreadcrumb(stage: "downloading", fileName: nil)
         emitSnapshot()
         if refreshInBackground {
             proceedWithRun(session: session, notify: notify)
@@ -662,7 +739,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                     self.finishRun(with: .failure(error))
                     return
                 }
-                self.validateCompletedFiles(tier: tier)
+                _ = await self.validateCompletedFilesOnHashQueue(tier: tier)
                 self.proceedWithRun(session: session, notify: notify)
             }
         }
@@ -729,7 +806,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 for file in repoState.files
                 where !file.completed && !file.landedPendingValidation {
                     candidates.append(SourceRacer.SampleFile(
-                        repoID: repoState.repoID, name: file.name, size: file.size))
+                        repoID: repoState.repoID,
+                        revision: ModelBundles.revision(for: repoState.repoID),
+                        name: file.name, size: file.size))
                 }
             }
         }
@@ -738,7 +817,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         }
         guard let firstRepo = ModelBundles.repos(for: tier).first else { return nil }
         return SourceRacer.SampleFile(
-            repoID: firstRepo.repoID, name: "model.safetensors", size: -1)
+            repoID: firstRepo.repoID, revision: firstRepo.revision,
+            name: "model.safetensors", size: -1)
     }
 
     /// The user changed the source preference (Auto / Hugging Face
@@ -775,12 +855,18 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// the run ended meanwhile, a fresh background-capable run is
     /// activated for them.
     private func refreshPlanAndValidate(tier: PlannerTier) async {
+        #if canImport(UIKit)
+        // Build 10 (synthesis fix 10): no plan-refresh/scan work in
+        // background wakes — the wake exists to deliver download
+        // events; the refresh runs at the next foreground start.
+        if UIApplication.shared.applicationState == .background { return }
+        #endif
         // Build 7 (review fix 6): mark validating BEFORE the
         // network buildPlan, so Generate stays gated for the whole
         // window in which the scan could still delete files.
         setValidating(true)
         try? await buildPlan(tier: tier, source: currentRunSource())
-        let invalidated = validateCompletedFiles(tier: tier)
+        let invalidated = await validateCompletedFilesOnHashQueue(tier: tier)
         if isRunActive(tier: tier) {
             if let session {
                 reconcileAndAdvance(session: session)
@@ -817,6 +903,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// No-op while a run is active — a run validates before it
     /// proceeds anyway.
     func repairScan(tier: PlannerTier) {
+        #if canImport(UIKit)
+        // Build 10 (synthesis fix 10): no scan work in background
+        // wakes (see refreshPlanAndValidate).
+        if UIApplication.shared.applicationState == .background { return }
+        #endif
         lock.lock()
         let isRunning = running
         lock.unlock()
@@ -826,7 +917,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             // of the scan, including the network buildPlan window.
             self.setValidating(true)
             try? await self.buildPlan(tier: tier, source: SourceRacer.activeSource())
-            let invalidated = self.validateCompletedFiles(tier: tier)
+            let invalidated = await self.validateCompletedFilesOnHashQueue(tier: tier)
             guard !invalidated.isEmpty else {
                 self.emitSnapshot()
                 return
@@ -901,6 +992,22 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// repair stops and the file waits for the manual Repair action
     /// instead of looping. Synchronous file work; callers run it off
     /// the main thread (the start/restore/repairScan tasks).
+    /// Build 10 (synthesis fix 1): the scan, routed through the
+    /// one serial `.utility` hash queue like every other hash —
+    /// the Build 9 scan hashed inline on its caller's thread,
+    /// concurrently with the deferred validations.
+    private func validateCompletedFilesOnHashQueue(tier: PlannerTier) async -> [String] {
+        await withCheckedContinuation { continuation in
+            HashScheduler.submit { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: [])
+                    return
+                }
+                continuation.resume(returning: self.validateCompletedFiles(tier: tier))
+            }
+        }
+    }
+
     @discardableResult
     private func validateCompletedFiles(tier: PlannerTier) -> [String] {
         lock.lock()
@@ -1041,7 +1148,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             return
         }
         lock.unlock()
-        validationQueue.async { [weak self] in
+        // Build 10 (synthesis fix 1): ALL hashes route through the
+        // one serial .utility hash queue — never concurrent with
+        // each other, and gated while a transfer is active unless
+        // a BGContinued grant covers the work.
+        HashScheduler.submit { [weak self] in
             self?.resolvePendingValidation(
                 tier: tier, repoID: repoID, fileName: fileName, claimKey: claimKey)
         }
@@ -1055,6 +1166,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         validatingFraction = 0
         validatingStartedAt = Date()
         lock.unlock()
+        // Breadcrumb follows the phase (synthesis fix 11): a death
+        // during hashing reads "verifying", not "downloading".
+        writeDownloadBreadcrumb(stage: "verifying", fileName: fileName)
     }
 
     private func endValidatingDisplay() {
@@ -1124,6 +1238,37 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             .files.first { $0.name == fileName }?
             .landedPendingValidation ?? false
         guard stillPending else {
+            // Build 10 (synthesis fix 7): a hash MISMATCH is
+            // recorded even when the file is no longer pending —
+            // the Build 9 code discarded the result here, so a
+            // scan/plan path that had (wrongly) settled the file
+            // first made the corrupt copy permanent. If the file
+            // currently reads complete but the bytes on disk fail
+            // their hash, invalidate it for re-download.
+            if !valid {
+                var wasCompleted = false
+                updateFileLocked(tier: tier, repoID: repoID, fileName: fileName) { state in
+                    wasCompleted = state.completed
+                    if state.completed {
+                        state.completed = false
+                        state.hashVerified = false
+                        state.bytesDownloaded = 0
+                        state.resumeData = nil
+                        state.integrityFailures += 1
+                    }
+                }
+                if wasCompleted {
+                    if !repairFileNames.contains(fileName) {
+                        repairFileNames.append(fileName)
+                    }
+                    persistLocked()
+                    lock.unlock()
+                    try? FileManager.default.removeItem(at: url)
+                    deleteMarker(for: repo)
+                    emitSnapshot()
+                    return
+                }
+            }
             lock.unlock()
             return
         }
@@ -1231,6 +1376,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // it get-only, and this session only means anything on iOS.
         configuration.waitsForConnectivity = true
         #endif
+        // Build 10 (synthesis fix 4): transfers run one file at a
+        // time by design, but cap host connections anyway so a
+        // future concurrency change can never stampede the host.
+        configuration.httpMaximumConnectionsPerHost = 3
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         queue.name = "com.andrepato.songspike.downloads.delegate"
@@ -1316,6 +1465,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentRepoID = nil
         currentFileName = nil
         hasBegunFile = false
+        markTransferInactiveLocked()
         spaceBlock = (needed: neededBytes, available: availableBytes)
         lastFailureMessage = nil
         cachedAvailableCapacity = availableBytes
@@ -1323,6 +1473,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let handler = finishedHandler
         lock.unlock()
         Self.setRunActiveFlag(false)
+        DownloadBreadcrumb.clear()
         stopWatchdog()
         emitSnapshot()
         #if canImport(UIKit)
@@ -1346,6 +1497,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
         guard checkSpaceGate(tier: tier, notify: notify) else { return }
         startWatchdog()
+        // Build 10 (synthesis fix 4): create every remaining file's
+        // task NOW, in this process, before advancing — background
+        // wakes later only move/record files and resume these.
+        createRemainingTasks(session: session, tier: tier)
         reconcileAndAdvance(session: session)
     }
 
@@ -1372,6 +1527,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
 
     private func startWatchdog() {
         lock.lock()
+        lastWatchdogTickAt = Date()
         if watchdogTimer != nil {
             lock.unlock()
             return
@@ -1409,6 +1565,21 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             lock.unlock()
             return
         }
+        // Build 10 (synthesis fix 2): suspension detection. The
+        // timer cannot fire while the process is suspended, so a
+        // tick gap ≫ 5 s means the process was asleep — bytes may
+        // legitimately not have moved *in this process's view*
+        // while nsurlsessiond kept working, and the Build 8 guard
+        // below only covers the case where the counter HAS
+        // advanced by the first post-resume tick. On a gap, reset
+        // the idle clock and give the transfer a full window.
+        let tickGap = Date().timeIntervalSince(lastWatchdogTickAt)
+        lastWatchdogTickAt = Date()
+        if tickGap > 20 {
+            lastProgressAt = Date()
+            lock.unlock()
+            return
+        }
         // Build 8: sample the live task's own byte counter first.
         // After a relaunch (or while this process was suspended —
         // a dispatch timer cannot fire in a suspended process, and
@@ -1434,8 +1605,27 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         }
         if let task = currentDownloadTask {
             watchdogCancelPending = true
+            let tier = currentTier
+            let repoID = currentRepoID
+            let fileName = currentFileName
             lock.unlock()
-            task.cancel()
+            // Build 10 (synthesis fix 2): NEVER plain-cancel a
+            // background transfer — plain cancel yields no resume
+            // data, and the error path then deletes the stored
+            // data, restarting a multi-GB file from byte 0 (the
+            // single most destructive slow-download mechanism the
+            // review found). Cancel by producing resume data and
+            // store it the moment it arrives.
+            task.cancel(byProducingResumeData: { [weak self] data in
+                guard let self, let data, !data.isEmpty,
+                      let tier, let repoID, let fileName else { return }
+                self.lock.lock()
+                self.updateFileLocked(tier: tier, repoID: repoID, fileName: fileName) { state in
+                    state.resumeData = data
+                }
+                self.persistLocked()
+                self.lock.unlock()
+            })
             return
         }
         let fileName = currentFileName ?? "the current file"
@@ -1481,6 +1671,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             let directory = ModelBundles.repoDirectory(repo)
             let repoComplete = ModelBundles.isDownloaded(repo)
             for index in merged.indices {
+                // Build 10 (synthesis fix 7 — CRITICAL): a
+                // landed-pending-validation file is NEVER promoted
+                // here. The Build 9 merge promoted any size-matching
+                // file to completed and cleared its pending flag, so
+                // a corrupt right-size file could be marked ready
+                // and its deferred hash result discarded — the
+                // Build 4 failure mode returning through the Build 8
+                // path. The hash decides, always.
+                if merged[index].landedPendingValidation { continue }
                 let destination = directory.appendingPathComponent(merged[index].name)
                 if repoComplete {
                     merged[index].completed = true
@@ -1572,7 +1771,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // Build 10: the fetch goes to the run's chosen source, so a
         // run's plan and its files come from the same source (the
         // mirror serves the identical blobs API).
-        guard let url = source.planURL(repoID: repoID) else {
+        guard let url = source.planURL(repoID: repoID, revision: ModelBundles.revision(for: repoID)) else {
             throw ModelDownloaderError.fileListFailed(repoID: repoID, underlying: "bad URL")
         }
         do {
@@ -1590,102 +1789,38 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
 
     // MARK: - Run control
 
-    /// Adopts a still-running background task for the next file when
-    /// one exists (the relaunch case); otherwise creates the next task.
-    private func reconcileAndAdvance(session: URLSession) {
-        session.getAllTasks { [weak self] tasks in
-            guard let self else { return }
-            self.lock.lock()
-            guard self.running, let tier = self.currentTier else {
-                self.lock.unlock()
-                return
-            }
-            guard let next = self.nextIncompleteLocked(tier: tier) else {
-                // Build 8 finish guards: never finish while a landed
-                // file's hash is still outstanding, or while the
-                // persisted plan is partial (a process died mid-plan;
-                // the background refresh completes it and reconciles
-                // again). The run simply stays active meanwhile.
-                let settled = !self.hasPendingValidationLocked(tier: tier)
-                    && self.planIsCompleteLocked(tier: tier)
-                self.lock.unlock()
-                if settled {
-                    self.finishRun(with: .success(()))
-                }
-                return
-            }
-            // Build 10: a live task may have been created from
-            // either source (the winner can change between runs),
-            // so URL adoption matching accepts both sources' URLs.
-            // The taskDescription match below stays primary — it is
-            // source-independent.
-            let expectedURLs = DownloadSource.allCases.compactMap {
-                $0.fileURL(repoID: next.repo.repoID, file: next.file.name)
-            }
-            let expectedDescription = "\(next.repo.repoID)/\(next.file.name)"
-            let downloads = tasks.compactMap { $0 as? URLSessionDownloadTask }
-            // Adoption matching (Build 8): taskDescription first
-            // (stamped at creation, survives relaunch, and is the
-            // only handle a resume-data task reliably carries), then
-            // request URL, then — the plan is strictly one task at a
-            // time — a single live download task IS the next file's
-            // task (the pre-Build 8 relaunch case: tasks created by
-            // older builds carry no description, and resume-data
-            // tasks may carry no usable request URL; Builds ≤7
-            // matched URL only and could start a duplicate task
-            // alongside the live one).
-            let live = downloads.first(where: { $0.taskDescription == expectedDescription })
-                ?? downloads.first(where: {
-                    guard let url = $0.originalRequest?.url ?? $0.currentRequest?.url else {
-                        return false
-                    }
-                    return expectedURLs.contains(url)
-                })
-                ?? (downloads.count == 1 ? downloads[0] : nil)
-            if let live {
-                self.currentRepoID = next.repo.repoID
-                self.currentFileName = next.file.name
-                self.currentTaskIdentifier = live.taskIdentifier
-                self.currentDownloadTask = live
-                self.hasBegunFile = true
-                self.lastProgressAt = Date()
-                self.lastObservedTaskIdentifier = live.taskIdentifier
-                self.lastObservedTaskBytes = live.countOfBytesReceived
-                let received = live.countOfBytesReceived
-                if received > 0 {
-                    self.updateFileLocked(
-                        tier: tier, repoID: next.repo.repoID, fileName: next.file.name
-                    ) { state in
-                        if received > state.bytesDownloaded {
-                            state.bytesDownloaded = received
-                        }
-                    }
-                }
-                // The plan is strictly one file at a time — cancel any
-                // stray tasks from an earlier interrupted state.
-                for other in downloads where other.taskIdentifier != live.taskIdentifier {
-                    other.cancel()
-                }
-                self.lock.unlock()
-                self.emitSnapshot()
-                return
-            }
-            self.lock.unlock()
-            self.beginFile(session: session, tier: tier, repo: next.repo, file: next.file)
+    private static func taskKey(repoID: String, fileName: String) -> String {
+        "\(repoID)/\(fileName)"
+    }
+
+    /// TransferActivity bookkeeping (synthesis fix 1's gate input):
+    /// balanced begin/end around this downloader's active transfer.
+    /// Call with `lock` held.
+    private func markTransferActiveLocked() {
+        if !transferMarked {
+            transferMarked = true
+            TransferActivity.begin()
         }
     }
 
-    private func beginFile(session: URLSession, tier: PlannerTier, repo: BundleRepo, file: FileDownloadState) {
-        // Per-file storage re-check (Build 3): space can shrink while
-        // earlier files download; never start a file the device
-        // cannot hold the rest of.
-        guard checkSpaceGate(tier: tier, notify: true) else { return }
-        // Build 10: the task is created from the run's source.
-        // Resume data is bound to the source URL it was captured
-        // from — usable only when the source is unchanged; on a
-        // source switch it is discarded and the file restarts from
-        // the current source (completed files are unaffected: the
-        // hash, not the source, decides what counts as downloaded).
+    /// Call with `lock` held.
+    private func markTransferInactiveLocked() {
+        if transferMarked {
+            transferMarked = false
+            TransferActivity.end()
+        }
+    }
+
+    /// Creates (but does not resume) the background task for one
+    /// file and registers it: from resume data when it is usable on
+    /// the run's source, else from the pinned URL. Build 10
+    /// (synthesis fix 10): resume data is CLEARED once a task has
+    /// been created from it — the blob is not re-encoded into every
+    /// persist for the file's whole transfer. Call with `lock`
+    /// NOT held (it locks internally for the state mutation).
+    private func makeTask(
+        session: URLSession, tier: PlannerTier, repo: BundleRepo, file: FileDownloadState
+    ) -> URLSessionDownloadTask? {
         let source = currentRunSource()
         let canResume = (file.resumeData.map { !$0.isEmpty } ?? false)
             && SourceRacer.canUseResume(
@@ -1698,53 +1833,132 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 state.bytesDownloaded = 0
             }
         }
+        let resumeData = canResume ? file.resumeData : nil
+        if canResume {
+            updateFileLocked(tier: tier, repoID: repo.repoID, fileName: file.name) { state in
+                state.resumeData = nil
+            }
+        }
         persistLocked()
         lock.unlock()
         let task: URLSessionDownloadTask
-        if canResume, let resumeData = file.resumeData {
+        if let resumeData {
             task = session.downloadTask(withResumeData: resumeData)
-        } else if let url = source.fileURL(repoID: repo.repoID, file: file.name) {
+        } else if let url = source.fileURL(repoID: repo.repoID, revision: repo.revision, file: file.name) {
             task = session.downloadTask(with: url)
         } else {
-            finishRun(with: .failure(
-                ModelDownloaderError.downloadFailed(file: file.name, underlying: "bad URL")))
-            return
+            return nil
         }
         // Build 8: stamp the task so a later process can re-adopt
         // it by identity — resume-data tasks may carry no usable
         // request URL after a relaunch.
-        task.taskDescription = "\(repo.repoID)/\(file.name)"
+        task.taskDescription = Self.taskKey(repoID: repo.repoID, fileName: file.name)
         lock.lock()
-        currentRepoID = repo.repoID
-        currentFileName = file.name
-        currentTaskIdentifier = task.taskIdentifier
-        currentDownloadTask = task
-        hasBegunFile = true
-        lastProgressAt = Date()
-        lastObservedTaskIdentifier = task.taskIdentifier
-        lastObservedTaskBytes = task.countOfBytesReceived
+        fileTasks[Self.taskKey(repoID: repo.repoID, fileName: file.name)] = task
         lock.unlock()
-        task.resume()
-        emitSnapshot()
+        return task
     }
 
-    /// Advances after the current file landed: next file, or finish.
-    private func advanceAfterCurrentFile() {
+    /// Build 10 (synthesis fix 4): create tasks for ALL remaining
+    /// files of the tier up front — at run start, in the process
+    /// that started the run — instead of one at a time inside
+    /// background completion wakes, where tasks created in the
+    /// background are treated as discretionary by the system and
+    /// crawl. The tasks sit suspended; `beginFile` resumes them
+    /// one at a time in plan order, so a background wake only ever
+    /// moves/records a landed file and resumes an existing task.
+    private func createRemainingTasks(session: URLSession, tier: PlannerTier) {
         lock.lock()
-        guard running, let tier = currentTier, let session else {
+        let tierState = persisted.tiers[tier.rawValue]
+        let registered = Set(fileTasks.keys)
+        lock.unlock()
+        guard let tierState else { return }
+        for repo in ModelBundles.repos(for: tier) {
+            guard let repoState = tierState.repos.first(where: { $0.repoID == repo.repoID })
+            else { continue }
+            for file in repoState.files
+            where !file.completed && !file.landedPendingValidation {
+                let key = Self.taskKey(repoID: repo.repoID, fileName: file.name)
+                if registered.contains(key) { continue }
+                _ = makeTask(session: session, tier: tier, repo: repo, file: file)
+            }
+        }
+    }
+
+    /// Reconciles the session's live tasks with the plan (the
+    /// relaunch case) and advances: adopts live tasks into the
+    /// registry, then begins the next incomplete file.
+    ///
+    /// Build 10 (synthesis fix 8 — adoption hygiene): a task is
+    /// adopted ONLY when it is actually live (`.running` /
+    /// `.suspended`) AND its `taskDescription` exactly names a
+    /// planned file. The Build 8 `count == 1` fallback is gone: it
+    /// could adopt a just-FINISHED task as the next file's task and
+    /// wedge the run on "Downloading" at 0 B/s forever (review
+    /// F7). Duplicates for one file (an interrupted state left
+    /// two): the one with more bytes received wins, the other is
+    /// cancelled — its progress is superseded by the winner's.
+    private func reconcileAndAdvance(session: URLSession) {
+        session.getAllTasks { [weak self] tasks in
+            guard let self else { return }
+            self.lock.lock()
+            guard self.running, let tier = self.currentTier else {
+                self.lock.unlock()
+                return
+            }
+            // The plan's file keys for this tier.
+            var planKeys = Set<String>()
+            if let tierState = self.persisted.tiers[tier.rawValue] {
+                for repoState in tierState.repos {
+                    for file in repoState.files {
+                        planKeys.insert(Self.taskKey(repoID: repoState.repoID, fileName: file.name))
+                    }
+                }
+            }
+            let downloads = tasks.compactMap { $0 as? URLSessionDownloadTask }
+            var adopted: [String: URLSessionDownloadTask] = [:]
+            var duplicates: [URLSessionDownloadTask] = []
+            for task in downloads {
+                guard task.state == .running || task.state == .suspended,
+                      let description = task.taskDescription,
+                      planKeys.contains(description) else { continue }
+                if let existing = adopted[description] {
+                    if task.countOfBytesReceived > existing.countOfBytesReceived {
+                        duplicates.append(existing)
+                        adopted[description] = task
+                    } else {
+                        duplicates.append(task)
+                    }
+                } else {
+                    adopted[description] = task
+                }
+            }
+            for (key, task) in adopted {
+                self.fileTasks[key] = task
+            }
+            self.lock.unlock()
+            for duplicate in duplicates {
+                duplicate.cancel()
+            }
+            self.advanceToNextFile(session: session)
+        }
+    }
+
+    /// Begins the next incomplete file (resuming its pre-created
+    /// task), or finishes the run when nothing is left and every
+    /// landed file's hash has settled.
+    private func advanceToNextFile(session: URLSession) {
+        lock.lock()
+        guard running, let tier = currentTier else {
             lock.unlock()
             return
         }
-        currentTaskIdentifier = nil
-        currentDownloadTask = nil
-        currentRepoID = nil
-        currentFileName = nil
         guard let next = nextIncompleteLocked(tier: tier) else {
-            // Build 8 finish guards, same as reconcile: a landed
-            // file's deferred hash, or a partial plan awaiting its
-            // background refresh, keeps the run active — the
-            // validation/refresh completion reconciles it to a
-            // finish (or to the re-download of a failed file).
+            // Build 8 finish guards: never finish while a landed
+            // file's hash is still outstanding, or while the
+            // persisted plan is partial (a process died mid-plan;
+            // the background refresh completes it and reconciles
+            // again). The run simply stays active meanwhile.
             let settled = !hasPendingValidationLocked(tier: tier)
                 && planIsCompleteLocked(tier: tier)
             lock.unlock()
@@ -1757,6 +1971,67 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         beginFile(session: session, tier: tier, repo: next.repo, file: next.file)
     }
 
+    private func beginFile(session: URLSession, tier: PlannerTier, repo: BundleRepo, file: FileDownloadState) {
+        // Per-file storage re-check (Build 3): space can shrink while
+        // earlier files download; never start a file the device
+        // cannot hold the rest of.
+        guard checkSpaceGate(tier: tier, notify: true) else { return }
+        // Build 10 (synthesis fix 4): the task normally already
+        // exists — created up front at run start (or adopted at
+        // reconcile) — and is simply resumed here. A registry entry
+        // whose task is finished/cancelled is dropped and recreated
+        // (the retry paths land here after consuming their task).
+        // Creation on this path happens in the foreground flows
+        // (start / repair / retry), not in background wakes.
+        let key = Self.taskKey(repoID: repo.repoID, fileName: file.name)
+        lock.lock()
+        var task = fileTasks[key]
+        if let existing = task,
+           existing.state == .completed || existing.state == .canceling {
+            fileTasks[key] = nil
+            task = nil
+        }
+        lock.unlock()
+        if task == nil {
+            task = makeTask(session: session, tier: tier, repo: repo, file: file)
+        }
+        guard let task else {
+            finishRun(with: .failure(
+                ModelDownloaderError.downloadFailed(file: file.name, underlying: "bad URL")))
+            return
+        }
+        lock.lock()
+        currentRepoID = repo.repoID
+        currentFileName = file.name
+        currentTaskIdentifier = task.taskIdentifier
+        currentDownloadTask = task
+        hasBegunFile = true
+        lastProgressAt = Date()
+        lastObservedTaskIdentifier = task.taskIdentifier
+        lastObservedTaskBytes = task.countOfBytesReceived
+        markTransferActiveLocked()
+        lock.unlock()
+        writeDownloadBreadcrumb(stage: "downloading", fileName: file.name)
+        task.resume()
+        emitSnapshot()
+    }
+
+    /// Advances after the current file landed: next file, or finish.
+    private func advanceAfterCurrentFile() {
+        lock.lock()
+        guard let session else {
+            lock.unlock()
+            return
+        }
+        currentTaskIdentifier = nil
+        currentDownloadTask = nil
+        currentRepoID = nil
+        currentFileName = nil
+        markTransferInactiveLocked()
+        lock.unlock()
+        advanceToNextFile(session: session)
+    }
+
     private func finishRun(with result: Result<Void, Error>) {
         lock.lock()
         let wasRunning = running
@@ -1766,6 +2041,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentRepoID = nil
         currentFileName = nil
         hasBegunFile = false
+        markTransferInactiveLocked()
         switch result {
         case .success:
             lastFailureMessage = nil
@@ -1782,6 +2058,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let tier = currentTier
         lock.unlock()
         Self.setRunActiveFlag(false)
+        DownloadBreadcrumb.clear()
         stopWatchdog()
         if case .success = result, let tier {
             refreshMarkers(tier: tier)
@@ -1822,7 +2099,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             persistLocked()
         }
         lock.unlock()
-        emitSnapshot()
+        // Build 10 (synthesis fix 5): progress ticks are coalesced
+        // to ~4 Hz — the Build 9 code emitted a full snapshot (and
+        // a main-actor hop + Form re-render) per callback.
+        emitSnapshotThrottled()
     }
 
     func urlSession(
@@ -1844,6 +2124,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             emitSnapshot()
             return
         }
+        // The transfer is over whatever happens next: drop the
+        // task from the up-front registry (a retry creates a fresh
+        // one through beginFile).
+        lock.lock()
+        let finishedKey = Self.taskKey(repoID: match.repoID, fileName: match.fileName)
+        if fileTasks[finishedKey]?.taskIdentifier == downloadTask.taskIdentifier {
+            fileTasks[finishedKey] = nil
+        }
+        lock.unlock()
         let repo = BundleRepo(repoID: match.repoID, approxMegabytes: 0)
         let destination = ModelBundles.repoDirectory(repo).appendingPathComponent(match.fileName)
         var moveError: Error?
@@ -2008,6 +2297,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         guard let error else { return }
         guard let match = matchFile(for: task) else { return }
         lock.lock()
+        let errorKey = Self.taskKey(repoID: match.repoID, fileName: match.fileName)
+        if fileTasks[errorKey]?.taskIdentifier == task.taskIdentifier {
+            fileTasks[errorKey] = nil
+        }
         let isCurrent = running && currentTaskIdentifier == task.taskIdentifier
         // A stray duplicate task for the same file (cancelled during
         // reconcile) must not clobber the live task's progress.
@@ -2036,9 +2329,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             }
             if let resumeData {
                 state.resumeData = resumeData
-            } else {
+            } else if !watchdogCancel {
                 // No resume data from the system: any stored data is
                 // stale, so the next attempt restarts this file clean.
+                // Build 10 (synthesis fix 2): a watchdog cancel
+                // produces its resume data through the cancel
+                // completion instead — never delete it here.
                 state.resumeData = nil
             }
         }
@@ -2071,9 +2367,16 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let handler = backgroundCompletionHandler
         backgroundCompletionHandler = nil
         lock.unlock()
-        // Safe to invoke from the delegate queue: the handler only
-        // signals the system that event delivery is complete.
-        handler?()
+        // Build 10 (synthesis fix 6): Apple's guidance is to invoke
+        // the app delegate's completion handler on the main thread
+        // — the Build 9 code invoked it directly on the delegate
+        // queue (its comment claimed that was safe; both reviewers
+        // flagged it). The final file's hash validation does NOT
+        // ride this handler: it runs under the BGContinued grant,
+        // which spans the whole run until finishRun.
+        if let handler {
+            DispatchQueue.main.async { handler() }
+        }
     }
 
     // MARK: - State helpers (lock held unless noted)
@@ -2098,6 +2401,23 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
            let repoID = currentRepoID, let fileName = currentFileName {
             return FileMatch(tier: tier, repoID: repoID, fileName: fileName)
         }
+        // Build 10 (synthesis fixes 8 + F16): finishes match by
+        // taskDescription — the identity stamped at creation —
+        // then by exact request URL (either source, pinned
+        // revision). The Build ≤9 fallback "the active tier's
+        // first incomplete file" is GONE: it could attribute one
+        // file's finished bytes to a different file.
+        if let description = task.taskDescription {
+            for (tierRaw, tierState) in persisted.tiers {
+                guard let tier = PlannerTier(rawValue: tierRaw) else { continue }
+                for repoState in tierState.repos {
+                    for file in repoState.files
+                    where description == Self.taskKey(repoID: repoState.repoID, fileName: file.name) {
+                        return FileMatch(tier: tier, repoID: repoState.repoID, fileName: file.name)
+                    }
+                }
+            }
+        }
         if let url = task.originalRequest?.url ?? task.currentRequest?.url {
             for (tierRaw, tierState) in persisted.tiers {
                 guard let tier = PlannerTier(rawValue: tierRaw) else { continue }
@@ -2106,18 +2426,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                         // Build 10: tasks may come from either
                         // source — match both sources' URLs.
                         if DownloadSource.allCases.contains(where: {
-                            $0.fileURL(repoID: repoState.repoID, file: file.name) == url
+                            $0.fileURL(repoID: repoState.repoID,
+                                       revision: ModelBundles.revision(for: repoState.repoID),
+                                       file: file.name) == url
                         }) {
                             return FileMatch(tier: tier, repoID: repoState.repoID, fileName: file.name)
                         }
                     }
                 }
             }
-        }
-        if let activeRaw = persisted.activeTier,
-           let tier = PlannerTier(rawValue: activeRaw),
-           let next = nextIncompleteLocked(tier: tier) {
-            return FileMatch(tier: tier, repoID: next.repo.repoID, fileName: next.file.name)
         }
         return nil
     }
@@ -2219,7 +2536,21 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
 
     // MARK: - Snapshot
 
+    /// Build 10 (synthesis fix 5): the throttled emit for progress
+    /// ticks — at most ~4 per second. State transitions keep using
+    /// the immediate `emitSnapshot()`.
+    private func emitSnapshotThrottled() {
+        lock.lock()
+        let elapsed = Date().timeIntervalSince(lastSnapshotEmitAt)
+        lock.unlock()
+        guard elapsed >= 0.25 else { return }
+        emitSnapshot()
+    }
+
     private func emitSnapshot() {
+        lock.lock()
+        lastSnapshotEmitAt = Date()
+        lock.unlock()
         updateCachedCapacity()
         lock.lock()
         let handler = snapshotHandler
@@ -2359,6 +2690,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             snapshot.verifyingElapsedSeconds = validatingStartedAt
                 .map { now.timeIntervalSince($0) } ?? 0
         }
+        snapshot.persistenceError = persistenceError
         // Build 8: while a landed file's deferred hash is
         // outstanding the UI's "Verifying model files…" state is
         // the truth — the bytes are here, the file is not complete.
@@ -2435,9 +2767,19 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// Call with `lock` held.
     private func persistLocked() {
         lastPersistAt = Date()
-        guard let data = try? JSONEncoder().encode(persisted) else { return }
-        try? FileManager.default.createDirectory(
-            at: ModelBundles.modelsDirectory, withIntermediateDirectories: true)
-        try? data.write(to: Self.stateFileURL, options: [.atomic])
+        // Build 10 (synthesis fix 10): persistence failures are
+        // surfaced (snapshot + log), never `try?`-swallowed — they
+        // matter exactly in the low-storage states André has hit,
+        // where a silently lost state file loses resume data.
+        do {
+            let data = try JSONEncoder().encode(persisted)
+            try FileManager.default.createDirectory(
+                at: ModelBundles.modelsDirectory, withIntermediateDirectories: true)
+            try data.write(to: Self.stateFileURL, options: [.atomic])
+            persistenceError = nil
+        } catch {
+            persistenceError = "Download progress could not be saved: \(error.localizedDescription)"
+            print("SongSpike: persist failed: \(error)")
+        }
     }
 }

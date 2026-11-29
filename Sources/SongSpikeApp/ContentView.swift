@@ -192,6 +192,11 @@ struct ContentView: View {
             // task byte counters, both sources' probe speeds, the
             // per-file list and the verification phase — detail
             // through information, never invented numbers.
+            if let persistenceError = snapshot.persistenceError {
+                Text(persistenceError)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
             downloadDetail(
                 rows: snapshot.fileRows.map {
                     (name: $0.name, label: $0.label, size: $0.sizeBytes,
@@ -339,6 +344,11 @@ struct ContentView: View {
                                 : ""))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                    }
+                    if let persistenceError = viewModel.gemmaSnapshot.persistenceError {
+                        Text(persistenceError)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
                     }
                     downloadDetail(
                         rows: viewModel.gemmaSnapshot.fileRows.map {

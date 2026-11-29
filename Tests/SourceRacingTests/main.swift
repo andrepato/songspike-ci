@@ -21,35 +21,36 @@ func check(_ name: String, _ condition: Bool) {
 }
 
 let repo = "mlx-community/ACE-Step-1.5-turbo-bf16"
+let rev = "017ae1ba083087d8ac3770d0b7d9e30fe9fc1081"
 let file = "model.safetensors"
 
 // 1. File URL construction, both sources, exact strings.
 check("hf file url",
-      DownloadSource.huggingFace.fileURL(repoID: repo, file: file)?.absoluteString
-        == "https://huggingface.co/mlx-community/ACE-Step-1.5-turbo-bf16/resolve/main/model.safetensors")
+      DownloadSource.huggingFace.fileURL(repoID: repo, revision: rev, file: file)?.absoluteString
+        == "https://huggingface.co/mlx-community/ACE-Step-1.5-turbo-bf16/resolve/017ae1ba083087d8ac3770d0b7d9e30fe9fc1081/model.safetensors")
 check("mirror file url",
-      DownloadSource.hfMirror.fileURL(repoID: repo, file: file)?.absoluteString
-        == "https://hf-mirror.com/mlx-community/ACE-Step-1.5-turbo-bf16/resolve/main/model.safetensors")
+      DownloadSource.hfMirror.fileURL(repoID: repo, revision: rev, file: file)?.absoluteString
+        == "https://hf-mirror.com/mlx-community/ACE-Step-1.5-turbo-bf16/resolve/017ae1ba083087d8ac3770d0b7d9e30fe9fc1081/model.safetensors")
 
 // 2. Plan URL construction, both sources, exact strings.
 check("hf plan url",
-      DownloadSource.huggingFace.planURL(repoID: repo)?.absoluteString
-        == "https://huggingface.co/api/models/mlx-community/ACE-Step-1.5-turbo-bf16?blobs=true")
+      DownloadSource.huggingFace.planURL(repoID: repo, revision: rev)?.absoluteString
+        == "https://huggingface.co/api/models/mlx-community/ACE-Step-1.5-turbo-bf16/revision/017ae1ba083087d8ac3770d0b7d9e30fe9fc1081?blobs=true")
 check("mirror plan url",
-      DownloadSource.hfMirror.planURL(repoID: repo)?.absoluteString
-        == "https://hf-mirror.com/api/models/mlx-community/ACE-Step-1.5-turbo-bf16?blobs=true")
+      DownloadSource.hfMirror.planURL(repoID: repo, revision: rev)?.absoluteString
+        == "https://hf-mirror.com/api/models/mlx-community/ACE-Step-1.5-turbo-bf16/revision/017ae1ba083087d8ac3770d0b7d9e30fe9fc1081?blobs=true")
 
 // 3. Crash hardening: a file name a raw URL string cannot hold
 //    must produce a (percent-encoded) URL, never a trap.
-let oddURL = DownloadSource.huggingFace.fileURL(repoID: repo, file: "my file.safetensors")
+let oddURL = DownloadSource.huggingFace.fileURL(repoID: repo, revision: rev, file: "my file.safetensors")
 check("space in file name encodes, no trap",
       oddURL != nil && oddURL!.absoluteString.contains("%20"))
 
 // 4. Source recognition from a URL (relaunch adoption).
 check("source(for:) hf",
-      DownloadSource.source(for: DownloadSource.huggingFace.fileURL(repoID: repo, file: file)) == .huggingFace)
+      DownloadSource.source(for: DownloadSource.huggingFace.fileURL(repoID: repo, revision: rev, file: file)) == .huggingFace)
 check("source(for:) mirror",
-      DownloadSource.source(for: DownloadSource.hfMirror.fileURL(repoID: repo, file: file)) == .hfMirror)
+      DownloadSource.source(for: DownloadSource.hfMirror.fileURL(repoID: repo, revision: rev, file: file)) == .hfMirror)
 check("source(for:) foreign",
       DownloadSource.source(for: URL(string: "https://example.com/x")) == nil)
 check("source(for:) nil", DownloadSource.source(for: nil) == nil)
@@ -87,9 +88,9 @@ check("unknown provenance treated as hf",
       SourceRacer.canUseResume(resumeSourceRaw: "somethingElse", current: .huggingFace))
 
 // 7. Probe sample selection: the largest candidate; nil when none.
-let small = SourceRacer.SampleFile(repoID: repo, name: "config.json", size: 928)
-let big = SourceRacer.SampleFile(repoID: repo, name: "model.safetensors", size: 4_790_000_000)
-let mid = SourceRacer.SampleFile(repoID: repo, name: "tokenizer.json", size: 33_000_000)
+let small = SourceRacer.SampleFile(repoID: repo, revision: rev, name: "config.json", size: 928)
+let big = SourceRacer.SampleFile(repoID: repo, revision: rev, name: "model.safetensors", size: 4_790_000_000)
+let mid = SourceRacer.SampleFile(repoID: repo, revision: rev, name: "tokenizer.json", size: 33_000_000)
 check("probe sample is largest",
       SourceRacer.probeSample(from: [small, big, mid]) == big)
 check("probe sample single",
@@ -118,8 +119,10 @@ check("preference labels",
 //     entry point): exact mirror string for the weights file.
 check("gemma weights mirror url",
       DownloadSource.hfMirror.fileURL(
-        repoID: "mlx-community/gemma-3-1b-it-4bit", file: "model.safetensors")?.absoluteString
-        == "https://hf-mirror.com/mlx-community/gemma-3-1b-it-4bit/resolve/main/model.safetensors")
+        repoID: "mlx-community/gemma-3-1b-it-4bit",
+        revision: "2d44e83dc9e80843d22fb941d3d699a0b1351aa6",
+        file: "model.safetensors")?.absoluteString
+        == "https://hf-mirror.com/mlx-community/gemma-3-1b-it-4bit/resolve/2d44e83dc9e80843d22fb941d3d699a0b1351aa6/model.safetensors")
 
 // 11. Build 10 (download detail): a race persists BOTH sources'
 //     probe speeds for the side-by-side display.

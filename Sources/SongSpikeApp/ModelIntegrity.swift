@@ -1,4 +1,10 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// Model-file integrity validation (Build 4).
 ///
@@ -19,9 +25,18 @@ import Foundation
 /// - `sha256Hex(ofFileAt:)` — the strong check: a streaming SHA-256
 ///   of the whole file, compared against the `lfs.sha256` the HF
 ///   blobs API publishes for every LFS file in these repos (all the
-///   safetensors carry one — verified live 2026-11-18). Pure Swift
-///   (FIPS 180-4) so the exact code that ships is exercised by the
-///   local test harness; a few seconds for the 4.8 GB turbo file.
+///   safetensors carry one — verified live 2026-11-18).
+///
+/// Build 10 (review synthesis fix 1 — both reviewers' #1 finding):
+/// the hand-written pure-Swift SHA-256 allocated a fresh 64-word
+/// array for EVERY 64-byte block (~175M allocations across a full
+/// setup) and was the single biggest whole-phone-slowdown cause in
+/// the app. It is replaced by CryptoKit's hardware-accelerated
+/// SHA-256, the file is read with F_NOCACHE so hashing stops
+/// evicting the page cache the transfer path is writing through,
+/// and every caller routes through the one serial `.utility` hash
+/// queue (`HashScheduler`). The pure-Swift hasher below remains
+/// ONLY as the non-CryptoKit fallback (host harness), unchanged.
 enum ModelIntegrity {
 
     // MARK: - Safetensors header validation
@@ -123,9 +138,18 @@ enum ModelIntegrity {
     ) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
+        #if canImport(Darwin)
+        // F_NOCACHE: hashing gigabytes must not evict the page
+        // cache the live transfer is writing through.
+        _ = fcntl(handle.fileDescriptor, F_NOCACHE, 1)
+        #endif
         let total = fileSize(at: url) ?? 0
         var hashed: Int64 = 0
+        #if canImport(CryptoKit)
+        var hasher = SHA256()
+        #else
         var hasher = SHA256Hasher()
+        #endif
         while true {
             let chunk: Data?
             do {
@@ -136,13 +160,21 @@ enum ModelIntegrity {
             // EOF is an empty Data on Darwin and nil in
             // swift-corelibs-foundation — both end the loop.
             guard let chunk, !chunk.isEmpty else { break }
+            #if canImport(CryptoKit)
+            hasher.update(data: chunk)
+            #else
             hasher.update(chunk)
+            #endif
             hashed += Int64(chunk.count)
             if let progress, total > 0 {
                 progress(min(1, Double(hashed) / Double(total)))
             }
         }
+        #if canImport(CryptoKit)
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        #else
         return hasher.finalizeHex()
+        #endif
     }
 
     private static func fileSize(at url: URL) -> Int64? {

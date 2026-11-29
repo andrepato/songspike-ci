@@ -101,7 +101,7 @@ enum GemmaBundle {
     /// `URL(string:)` here; a nil now surfaces as the run's plain
     /// failure instead of a trap.
     static func downloadURL(for file: File, source: DownloadSource) -> URL? {
-        source.fileURL(repoID: repoID, file: file.name)
+        source.fileURL(repoID: repoID, revision: revision, file: file.name)
     }
 
     /// Downloaded = marker present AND the weights file is on disk
@@ -156,6 +156,8 @@ struct GemmaDownloadSnapshot: Sendable, Equatable {
     var verifyingFileName: String?
     var verifyingFraction: Double = 0
     var verifyingElapsedSeconds: Double = 0
+    /// Build 10 (synthesis fix 10): last persistence failure.
+    var persistenceError: String?
 
     var isActive: Bool { status == .downloading || status == .validating }
     var overallFraction: Double {
@@ -181,6 +183,29 @@ private struct GemmaFileState: Codable, Sendable {
     /// (whose tasks only ever came from huggingface.co) decode
     /// unchanged.
     var downloadSource: String? = nil
+    /// Build 10 (synthesis fix 3): the file has landed (bytes on
+    /// disk at full size) but its hash has not settled — the ACE
+    /// landed-pending pattern. The next task chains FIRST; this
+    /// file completes only when its deferred validation passes.
+    var landedPendingValidation: Bool = false
+}
+
+extension GemmaFileState {
+    /// Tolerant decoding: every field falls back to its default
+    /// when absent, so state files from earlier builds (which lack
+    /// `landedPendingValidation`, and pre-Build 10 ones without
+    /// `downloadSource`) keep loading.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        completed = try container.decodeIfPresent(Bool.self, forKey: .completed) ?? false
+        hashVerified = try container.decodeIfPresent(Bool.self, forKey: .hashVerified) ?? false
+        bytesDownloaded = try container.decodeIfPresent(Int64.self, forKey: .bytesDownloaded) ?? 0
+        resumeData = try container.decodeIfPresent(Data.self, forKey: .resumeData)
+        downloadSource = try container.decodeIfPresent(String.self, forKey: .downloadSource)
+        landedPendingValidation = try container.decodeIfPresent(
+            Bool.self, forKey: .landedPendingValidation) ?? false
+    }
 }
 
 private struct GemmaStateFile: Codable, Sendable {
@@ -241,7 +266,20 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private var validatingStartedAt: Date?
     private var watchdogTimer: DispatchSourceTimer?
     private let watchdogQueue = DispatchQueue(label: "com.andrepato.songspike.gemma.watchdog")
-    private let validationQueue = DispatchQueue(label: "com.andrepato.songspike.gemma.validation")
+    // Build 10 (synthesis fixes 1/3/5/10): validations route
+    // through the shared HashScheduler (the per-downloader
+    // validation queue is gone); `downloadedCached` replaces the
+    // per-snapshot filesystem isDownloaded check; the rest mirror
+    // ModelDownloader's synthesis state. Guarded by `lock`.
+    private var validationsOutstanding = 0
+    private var downloadedCached = GemmaBundle.isDownloaded
+    private var lastSnapshotEmitAt = Date.distantPast
+    private var lastWatchdogTickAt = Date.distantPast
+    private var persistenceError: String?
+    private var transferMarked = false
+    /// The file the watchdog just cancelled by producing resume
+    /// data — its error callback must not clear that data.
+    private var watchdogCancelledFile: String?
 
     /// Build 10: set at init when the previous process died
     /// mid-download (see `capturePreviousDownloadDeath`); surfaced
@@ -280,9 +318,17 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             return
         }
         let done = state.files.filter { $0.completed }.count
-        let note = "The app closed or was killed during the last writing-model "
+        var note = "The app closed or was killed during the last writing-model "
             + "download (\(done) of \(state.files.count) files complete). "
             + "It resumes from the saved state — no files were lost."
+        // Build 10 (synthesis fix 11): the breadcrumb names the
+        // stage/file/memory at death, when it was this downloader.
+        if let crumb = DownloadBreadcrumb.read(), crumb.downloader == "gemma" {
+            note += " Last stage: \(crumb.stage)"
+                + (crumb.fileName.map { " (\($0))" } ?? "")
+                + ", memory \(crumb.footprintMB) MB, thermal \(crumb.thermal)."
+            DownloadBreadcrumb.clear()
+        }
         previousInterruptionNote = note
         DownloadDeathRecorder.record(
             downloader: "GemmaDownloader",
@@ -301,10 +347,17 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     }
 
     private func persistLocked() {
-        try? FileManager.default.createDirectory(
-            at: ModelBundles.modelsDirectory, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(state) {
-            try? data.write(to: Self.stateFileURL, options: [.atomic])
+        // Build 10 (synthesis fix 10): persistence failures are
+        // surfaced, never `try?`-swallowed (see ModelDownloader).
+        do {
+            try FileManager.default.createDirectory(
+                at: ModelBundles.modelsDirectory, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: Self.stateFileURL, options: [.atomic])
+            persistenceError = nil
+        } catch {
+            persistenceError = "Download progress could not be saved: \(error.localizedDescription)"
+            print("SongSpike Gemma: persist failed: \(error)")
         }
     }
 
@@ -324,6 +377,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         #else
         configuration = URLSessionConfiguration.default
         #endif
+        configuration.httpMaximumConnectionsPerHost = 3
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         queue.name = "com.andrepato.songspike.gemma.delegate"
@@ -384,9 +438,14 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         }
         // Storage pre-flight gate: remaining bytes vs the volume's
         // available capacity + the shared safety margin.
+        // Build 10 (synthesis fix, Codex #9): an UNMEASURABLE
+        // capacity (nil) permits the run — the ACE downloader's
+        // policy. Build 9 treated nil as 0 and could block Gemma
+        // forever as "insufficient space" on a transient query
+        // failure.
         let remaining = remainingBytesLocked()
-        let available = ModelDownloader.availableCapacity() ?? 0
-        guard available >= remaining + ModelDownloader.spaceSafetyMargin else {
+        if let available = ModelDownloader.availableCapacity(),
+           available < remaining + ModelDownloader.spaceSafetyMargin {
             spaceBlock = (needed: remaining, available: available)
             state.wasActive = false
             persistLocked()
@@ -399,10 +458,28 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         running = true
         state.wasActive = true
         lastProgressAt = Date()
+        // Build 10 (synthesis fix 3): files adopted from disk at
+        // full size become landed-pending and their hashes are
+        // submitted up front — the download chain below never
+        // waits on them.
+        var adoptedPending: [String] = []
+        for index in state.files.indices
+        where !state.files[index].completed && !state.files[index].landedPendingValidation {
+            let spec = GemmaBundle.files.first(where: { $0.name == state.files[index].name })
+            if let spec, state.files[index].bytesDownloaded == spec.size, spec.size > 0 {
+                state.files[index].landedPendingValidation = true
+                adoptedPending.append(state.files[index].name)
+            }
+        }
         persistLocked()
         lock.unlock()
+        DownloadBreadcrumb.write(
+            downloader: "gemma", stage: "downloading", fileName: nil, bytes: 0)
         emitSnapshot()
         startWatchdog()
+        for name in adoptedPending {
+            submitValidation(fileName: name, session: session)
+        }
         #if canImport(UIKit)
         if userInitiated {
             // Build 10: submit the visible continued-processing
@@ -452,6 +529,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let weights = GemmaBundle.files.last
         let sample = SourceRacer.SampleFile(
             repoID: GemmaBundle.repoID,
+            revision: GemmaBundle.revision,
             name: weights?.name ?? "model.safetensors",
             size: weights?.size ?? -1)
         Task {
@@ -487,6 +565,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             let weights = GemmaBundle.files.last
             let sample = SourceRacer.SampleFile(
                 repoID: GemmaBundle.repoID,
+                revision: GemmaBundle.revision,
                 name: weights?.name ?? "model.safetensors",
                 size: weights?.size ?? -1)
             Task {
@@ -513,8 +592,27 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             let wasActive = self.state.wasActive
             let isRunning = self.running
             self.lock.unlock()
-            if let live = tasks.compactMap({ $0 as? URLSessionDownloadTask }).first,
-               !isRunning {
+            // Build 10 (synthesis fix 8): adoption is validated —
+            // Build 9 adopted the FIRST task blindly and took its
+            // taskDescription as the current file without checking
+            // it against the pinned file list. Now: only live
+            // (.running/.suspended) tasks whose description names
+            // a pinned file count; the adopted one is the earliest
+            // such file in plan order; any other live task is
+            // cancelled BY PRODUCING RESUME DATA, so its bytes
+            // survive as state instead of vanishing.
+            let live = tasks.compactMap { $0 as? URLSessionDownloadTask }
+                .filter { $0.state == .running || $0.state == .suspended }
+            let valid = live.filter { task in
+                guard let description = task.taskDescription else { return false }
+                return GemmaBundle.files.contains { $0.name == description }
+            }
+            if let adopted = GemmaBundle.files.compactMap({ spec in
+                valid.first(where: { $0.taskDescription == spec.name })
+            }).first, !isRunning {
+                for other in valid where other !== adopted {
+                    other.cancel(byProducingResumeData: { _ in })
+                }
                 // Adopt: mark the run live and track the task; its
                 // delegate callbacks land in this process now.
                 // Build 10: the adopted task keeps its own source;
@@ -523,12 +621,17 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 // winner / override.
                 self.lock.lock()
                 self.running = true
-                self.currentTask = live
-                self.currentFileName = live.taskDescription
+                self.currentTask = adopted
+                self.currentFileName = adopted.taskDescription
                 self.runSource = DownloadSource.source(
-                    for: live.originalRequest?.url ?? live.currentRequest?.url)
+                    for: adopted.originalRequest?.url ?? adopted.currentRequest?.url)
                     ?? SourceRacer.activeSource()
                 self.lastProgressAt = Date()
+                self.lastObservedTaskBytes = adopted.countOfBytesReceived
+                if !self.transferMarked {
+                    self.transferMarked = true
+                    TransferActivity.begin()
+                }
                 self.lock.unlock()
                 self.startWatchdog()
                 self.emitSnapshot()
@@ -573,28 +676,31 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         }
     }
 
-    /// Creates the background task for the next incomplete file, or
-    /// settles the run when nothing is left. Files that have landed
-    /// at full size but are not yet hash-verified are validated
-    /// first (on the validation queue); only a hash failure sends
-    /// them back through the download.
+    /// Creates the background task for the next incomplete file,
+    /// or settles the run when nothing is left to download.
+    ///
+    /// Build 10 (synthesis fix 3): CHAIN FIRST, like ACE-Step since
+    /// Build 8. Build 9's Gemma routed every landed file through
+    /// validation BEFORE creating the next task, so in a short
+    /// background wake the app could be suspended mid-hash with no
+    /// next task in flight — downloads stalled at every file
+    /// boundary. Now a landed file is marked pending, the next
+    /// task is created immediately, and the hash settles the file
+    /// independently on the shared hash queue. The run finishes
+    /// only when nothing is left to download AND no validation is
+    /// outstanding.
     private func advance(session: URLSession) {
         lock.lock()
         guard running else { lock.unlock(); return }
-        // Validation candidates: landed at full size, not settled.
-        if let pending = state.files.first(where: { fileState in
-            !fileState.completed
-                && fileState.bytesDownloaded
-                    == (GemmaBundle.files.first(where: { $0.name == fileState.name })?.size ?? -1)
-        }) {
-            let fileName = pending.name
+        guard let nextState = state.files.first(where: {
+            !$0.completed && !$0.landedPendingValidation
+        }) else {
+            let anyPending = state.files.contains { $0.landedPendingValidation }
+                || validationsOutstanding > 0
             lock.unlock()
-            validateLandedFile(named: fileName, session: session)
-            return
-        }
-        guard let nextState = state.files.first(where: { !$0.completed }) else {
-            lock.unlock()
-            finishRun(success: true)
+            if !anyPending {
+                finishRun(success: true)
+            }
             return
         }
         guard let file = GemmaBundle.files.first(where: { $0.name == nextState.name }) else {
@@ -610,6 +716,9 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // data is bound to its source's URL — on a source switch it
         // is discarded and the file restarts from the current
         // source (hash-verified files are never affected).
+        // Synthesis fix 10: resume data is cleared once a task has
+        // been created from it (it is not re-persisted for the
+        // whole transfer).
         let source = currentRunSource()
         let canResume = (resumeData.map { !$0.isEmpty } ?? false)
             && SourceRacer.canUseResume(
@@ -617,9 +726,11 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.lock()
         if let index = state.files.firstIndex(where: { $0.name == file.name }) {
             state.files[index].downloadSource = source.rawValue
-            if state.files[index].resumeData != nil && !canResume {
+            if state.files[index].resumeData != nil {
                 state.files[index].resumeData = nil
-                state.files[index].bytesDownloaded = 0
+                if !canResume {
+                    state.files[index].bytesDownloaded = 0
+                }
             }
             persistLocked()
         }
@@ -643,84 +754,125 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentFileName = file.name
         lastObservedTaskBytes = -1
         lastProgressAt = Date()
+        if !transferMarked {
+            transferMarked = true
+            TransferActivity.begin()
+        }
+        let downloadedSoFar = state.files.reduce(Int64(0)) { $0 + $1.bytesDownloaded }
         lock.unlock()
+        DownloadBreadcrumb.write(
+            downloader: "gemma", stage: "downloading",
+            fileName: file.name, bytes: downloadedSoFar)
         emitSnapshot()
         task.resume()
     }
 
-    /// SHA-256 + header validation for a landed file, off the
-    /// delegate queue. Success settles the file and advances the
-    /// run; failure deletes the copy and re-downloads it through
-    /// the normal flow.
-    private func validateLandedFile(named fileName: String, session: URLSession) {
+    /// Build 10 (synthesis fixes 1+3): submits a landed file's
+    /// deferred validation to the ONE shared serial `.utility`
+    /// hash queue. The file completes only when the validation
+    /// settles OK — the hash decides, never the byte counter.
+    private func submitValidation(fileName: String, session: URLSession) {
         lock.lock()
-        if validating {
-            lock.unlock()
-            return
+        validationsOutstanding += 1
+        lock.unlock()
+        HashScheduler.submit { [weak self] in
+            self?.settleValidation(fileName: fileName, session: session)
         }
+    }
+
+    /// Runs on the hash queue: existence + size for EVERY file
+    /// (synthesis F14 — "landed" is never trusted from a progress
+    /// counter; Build 9 checked existence only via the hash, so
+    /// hashless small files could be marked complete while
+    /// missing), the structural header check for safetensors, and
+    /// SHA-256 where the catalogue pins one. Success settles the
+    /// file; failure deletes the copy and returns the file to the
+    /// download chain.
+    private func settleValidation(fileName: String, session: URLSession) {
+        lock.lock()
         validating = true
-        // Build 10 (download detail): name the file being verified
-        // so the snapshot can show the phase per file.
+        // Download detail: name the file being verified so the
+        // snapshot can show the phase per file.
         validatingFileName = fileName
         validatingFraction = 0
         validatingStartedAt = Date()
         lock.unlock()
+        DownloadBreadcrumb.write(
+            downloader: "gemma", stage: "verifying",
+            fileName: fileName, bytes: 0, hashActive: true)
         emitSnapshot()
-        validationQueue.async { [weak self] in
-            guard let self else { return }
-            let url = GemmaBundle.directory.appendingPathComponent(fileName)
-            var ok = true
-            if fileName.hasSuffix(".safetensors") {
-                ok = ModelIntegrity.validateSafetensorsHeader(at: url)
-            }
-            if ok, let expected = GemmaBundle.files.first(where: { $0.name == fileName })?.sha256 {
-                var lastEmit = Date.distantPast
-                var lastFraction = -1.0
-                ok = ModelIntegrity.sha256Hex(ofFileAt: url, progress: { fraction in
-                    self.lock.lock()
-                    self.validatingFraction = fraction
-                    self.lock.unlock()
-                    if fraction - lastFraction >= 0.02
-                        || Date().timeIntervalSince(lastEmit) >= 1 {
-                        lastFraction = fraction
-                        lastEmit = Date()
-                        self.emitSnapshot()
-                    }
-                }) == expected
-            }
-            self.lock.lock()
-            self.validating = false
-            self.validatingFileName = nil
-            self.validatingFraction = 0
-            self.validatingStartedAt = nil
-            if let index = self.state.files.firstIndex(where: { $0.name == fileName }) {
-                if ok {
-                    self.state.files[index].completed = true
-                    self.state.files[index].hashVerified = true
-                    self.state.files[index].resumeData = nil
-                } else {
-                    self.state.files[index].bytesDownloaded = 0
-                    self.state.files[index].resumeData = nil
-                    try? FileManager.default.removeItem(at: url)
+        let url = GemmaBundle.directory.appendingPathComponent(fileName)
+        let spec = GemmaBundle.files.first(where: { $0.name == fileName })
+        var ok = true
+        let diskSize = (try? FileManager.default
+            .attributesOfItem(atPath: url.path))?[.size] as? Int64
+        if diskSize == nil || diskSize != spec?.size {
+            ok = false
+        }
+        if ok, fileName.hasSuffix(".safetensors") {
+            ok = ModelIntegrity.validateSafetensorsHeader(at: url)
+        }
+        if ok, let expected = spec?.sha256 {
+            var lastEmit = Date.distantPast
+            var lastFraction = -1.0
+            ok = ModelIntegrity.sha256Hex(ofFileAt: url, progress: { fraction in
+                self.lock.lock()
+                self.validatingFraction = fraction
+                self.lock.unlock()
+                if fraction - lastFraction >= 0.02
+                    || Date().timeIntervalSince(lastEmit) >= 1 {
+                    lastFraction = fraction
+                    lastEmit = Date()
+                    self.emitSnapshot()
                 }
-                self.persistLocked()
+            }) == expected
+        }
+        lock.lock()
+        validating = false
+        validatingFileName = nil
+        validatingFraction = 0
+        validatingStartedAt = nil
+        validationsOutstanding = max(0, validationsOutstanding - 1)
+        if let index = state.files.firstIndex(where: { $0.name == fileName }) {
+            if ok {
+                state.files[index].completed = true
+                state.files[index].hashVerified = true
+                state.files[index].landedPendingValidation = false
+                state.files[index].resumeData = nil
+            } else {
+                state.files[index].bytesDownloaded = 0
+                state.files[index].resumeData = nil
+                state.files[index].landedPendingValidation = false
+                try? FileManager.default.removeItem(at: url)
             }
-            let isRunning = self.running
-            self.lock.unlock()
-            self.writeMarkerIfSettled()
-            self.emitSnapshot()
-            if isRunning {
-                self.advance(session: session)
-            } else if !ok {
-                self.finishRun(success: false,
-                               message: "The copy of \(fileName) failed its integrity check and was discarded. Tap Create a song to download it again.")
-            }
+            persistLocked()
+        }
+        let isRunning = running
+        let hasCurrentTask = currentTask != nil
+        if !ok {
+            downloadedCached = GemmaBundle.isDownloaded
+        }
+        lock.unlock()
+        if ok {
+            writeMarkerIfSettled()
+        }
+        emitSnapshot()
+        if isRunning && !hasCurrentTask {
+            // The chain is waiting on this settle (either to fetch
+            // a failed file or to finish): advance decides which.
+            advance(session: session)
+        } else if !ok && !isRunning {
+            finishRun(success: false,
+                      message: "The copy of \(fileName) failed its integrity check and was discarded. Tap Create a song to download it again.")
         }
     }
 
     private func writeMarkerIfSettled() {
         lock.lock()
         let settled = allSettledLocked()
+        if settled {
+            downloadedCached = true
+        }
         lock.unlock()
         guard settled else { return }
         try? FileManager.default.createDirectory(
@@ -734,12 +886,17 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentTask = nil
         currentFileName = nil
         state.wasActive = false
+        if transferMarked {
+            transferMarked = false
+            TransferActivity.end()
+        }
         if !success {
             failureMessage = message ?? failureMessage
         }
         persistLocked()
         let handler = finishedHandler
         lock.unlock()
+        DownloadBreadcrumb.clear()
         stopWatchdog()
         if success {
             writeMarkerIfSettled()
@@ -762,30 +919,60 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
 
     private func startWatchdog() {
         stopWatchdog()
+        lock.lock()
+        lastWatchdogTickAt = Date()
+        lock.unlock()
         let timer = DispatchSource.makeTimerSource(queue: watchdogQueue)
         timer.schedule(deadline: .now() + 5, repeating: 5)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            // Build 10 (synthesis fix 2, incl. Codex #14): the
+            // whole tick runs under the lock with FRESH state —
+            // Build 9 read lastProgressAt before sampling the
+            // counter and then compared against the stale value.
+            // A tick gap ≫ 5 s means the process was suspended:
+            // reset the idle clock instead of cancelling a healthy
+            // transfer. And a cancel is only ever
+            // cancel(byProducingResumeData:) — never plain.
             self.lock.lock()
-            let isRunning = self.running
-            let task = self.currentTask
-            let lastProgress = self.lastProgressAt
-            self.lock.unlock()
-            guard isRunning, let task else { return }
+            let tickGap = Date().timeIntervalSince(self.lastWatchdogTickAt)
+            self.lastWatchdogTickAt = Date()
+            guard self.running, let task = self.currentTask else {
+                self.lock.unlock()
+                return
+            }
+            if tickGap > 20 {
+                self.lastProgressAt = Date()
+                self.lock.unlock()
+                return
+            }
             // Build 8 lesson: a live task whose byte counter
             // advanced is making progress even if no delegate
             // callback landed in this process yet.
             let received = task.countOfBytesReceived
-            self.lock.lock()
             if received != self.lastObservedTaskBytes {
                 self.lastObservedTaskBytes = received
                 self.lastProgressAt = Date()
                 self.lock.unlock()
                 return
             }
+            let idle = Date().timeIntervalSince(self.lastProgressAt)
+            let fileName = self.currentFileName
+            if idle > 60 {
+                self.watchdogCancelledFile = fileName
+            }
             self.lock.unlock()
-            if Date().timeIntervalSince(lastProgress) > 60 {
-                task.cancel()
+            if idle > 60 {
+                task.cancel(byProducingResumeData: { [weak self] data in
+                    guard let self, let data, !data.isEmpty,
+                          let fileName else { return }
+                    self.lock.lock()
+                    if let index = self.state.files.firstIndex(where: { $0.name == fileName }) {
+                        self.state.files[index].resumeData = data
+                    }
+                    self.persistLocked()
+                    self.lock.unlock()
+                })
                 self.finishRun(success: false,
                                message: "Download stalled — no progress for over a minute. Tap Create a song to resume.")
             }
@@ -805,10 +992,25 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
 
     // MARK: - Snapshot
 
+    /// Build 10 (synthesis fix 5): throttled emit for progress
+    /// ticks (~4 Hz); transitions use the immediate emit.
+    private func emitSnapshotThrottled() {
+        lock.lock()
+        let elapsed = Date().timeIntervalSince(lastSnapshotEmitAt)
+        lock.unlock()
+        guard elapsed >= 0.25 else { return }
+        emitSnapshot()
+    }
+
     private func emitSnapshot() {
         lock.lock()
+        lastSnapshotEmitAt = Date()
         var snapshot = GemmaDownloadSnapshot()
-        if GemmaBundle.isDownloaded {
+        // Build 10 (synthesis fix 5): the Build 9 snapshot hit the
+        // filesystem (GemmaBundle.isDownloaded) under the lock on
+        // EVERY emit; the cached flag is refreshed at settle /
+        // marker time instead.
+        if downloadedCached {
             snapshot.status = .complete
             snapshot.bytesDownloaded = GemmaBundle.totalBytes
         } else if let spaceBlock {
@@ -843,6 +1045,8 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             let rowState: String
             if let fileState, fileState.completed {
                 rowState = fileState.hashVerified ? "verified" : "landed"
+            } else if let fileState, fileState.landedPendingValidation {
+                rowState = "verifying"
             } else if validating, validatingFileName == spec.name {
                 rowState = "verifying"
             } else if running, currentFileName == spec.name {
@@ -892,6 +1096,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             snapshot.verifyingElapsedSeconds = validatingStartedAt
                 .map { now.timeIntervalSince($0) } ?? 0
         }
+        snapshot.persistenceError = persistenceError
         snapshot.fileName = currentFileName
         if let currentFileName,
            let file = GemmaBundle.files.first(where: { $0.name == currentFileName }),
@@ -933,7 +1138,9 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             persistLocked()
         }
         lock.unlock()
-        emitSnapshot()
+        // Build 10 (synthesis fix 5): progress ticks coalesce to
+        // ~4 Hz, like the bundle downloader.
+        emitSnapshotThrottled()
     }
 
     func urlSession(
@@ -964,17 +1171,23 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         if let index = state.files.firstIndex(where: { $0.name == fileName }) {
             state.files[index].bytesDownloaded = file.size
             state.files[index].resumeData = nil
+            // Build 10 (synthesis fix 3): landed, hash outstanding.
+            state.files[index].landedPendingValidation = true
         }
         currentTask = nil
         currentFileName = nil
+        if transferMarked {
+            transferMarked = false
+            TransferActivity.end()
+        }
         persistLocked()
         lock.unlock()
         emitSnapshot()
-        // advance() routes this landed file through validation and
-        // then chains the next file's task; only the small files
-        // ever precede another task, and the 733 MB weights file
-        // is last, so validation never holds a long chain open.
+        // Chain FIRST (create the next file's task inside this
+        // wake), THEN submit this file's hash — the ACE-Step
+        // pattern since Build 8, ported here by the review.
         advance(session: session)
+        submitValidation(fileName: fileName, session: session)
     }
 
     func urlSession(
@@ -986,16 +1199,43 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // pause, not a failure — persist and stop visibly.
         let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         lock.lock()
+        // Build 10 (synthesis fixes F13/F15): state updates apply
+        // to the file the task's description names — and resume
+        // data is CLEARED when the error supplies none (Build 9
+        // only ever set it, so a stale blob could fail-loop a
+        // file) — but the run is only failed by its CURRENT task;
+        // a stray/late callback for another task must not stop a
+        // healthy run.
+        let isCurrent = currentTask === task
         if let fileName = task.taskDescription,
            let index = state.files.firstIndex(where: { $0.name == fileName }) {
             if let resumeData {
                 state.files[index].resumeData = resumeData
+            } else if watchdogCancelledFile == fileName {
+                // The watchdog's cancel produced its resume data
+                // through the completion closure — keep it.
+                watchdogCancelledFile = nil
+            } else {
+                state.files[index].resumeData = nil
+            }
+            if let downloadTask = task as? URLSessionDownloadTask,
+               downloadTask.countOfBytesReceived > state.files[index].bytesDownloaded,
+               !state.files[index].completed {
+                state.files[index].bytesDownloaded = downloadTask.countOfBytesReceived
             }
         }
-        let isRunning = running
+        if isCurrent {
+            currentTask = nil
+            currentFileName = nil
+            if transferMarked {
+                transferMarked = false
+                TransferActivity.end()
+            }
+        }
+        let shouldFailRun = isCurrent && running
         persistLocked()
         lock.unlock()
-        if isRunning {
+        if shouldFailRun {
             finishRun(success: false,
                       message: "Download stopped: \(nsError.localizedDescription) Tap Create a song to resume.")
         }
@@ -1006,6 +1246,10 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         let handler = backgroundCompletionHandler
         backgroundCompletionHandler = nil
         lock.unlock()
-        handler?()
+        // Build 10 (synthesis fix 6): invoke on the main thread,
+        // per Apple's guidance (see ModelDownloader).
+        if let handler {
+            DispatchQueue.main.async { handler() }
+        }
     }
 }

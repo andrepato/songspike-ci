@@ -192,6 +192,15 @@ enum DownloadVisibility {
         lock.withLock { title }
     }
 
+    /// Build 10 (synthesis fix 1): a continued-processing grant is
+    /// live right now (the system delivered a task and it has not
+    /// completed/expired). The hash scheduler treats a live grant
+    /// as permission to hash alongside transfers — covering the
+    /// app's own work is what the grant is for.
+    static var hasActiveTask: Bool {
+        lock.withLock { box != nil }
+    }
+
     /// A user-initiated download started: submit the continued
     /// task so the system pill appears when André leaves the app.
     /// Called only from foreground user actions (Download tap,

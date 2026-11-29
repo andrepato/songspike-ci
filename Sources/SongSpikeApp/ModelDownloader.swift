@@ -859,7 +859,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // Build 10 (synthesis fix 10): no plan-refresh/scan work in
         // background wakes — the wake exists to deliver download
         // events; the refresh runs at the next foreground start.
-        if UIApplication.shared.applicationState == .background { return }
+        let appState = await UIApplication.shared.applicationState
+        if appState == .background { return }
         #endif
         // Build 7 (review fix 6): mark validating BEFORE the
         // network buildPlan, so Generate stays gated for the whole
@@ -903,16 +904,17 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// No-op while a run is active — a run validates before it
     /// proceeds anyway.
     func repairScan(tier: PlannerTier) {
-        #if canImport(UIKit)
-        // Build 10 (synthesis fix 10): no scan work in background
-        // wakes (see refreshPlanAndValidate).
-        if UIApplication.shared.applicationState == .background { return }
-        #endif
         lock.lock()
         let isRunning = running
         lock.unlock()
         guard !isRunning else { return }
         Task {
+            #if canImport(UIKit)
+            // Build 10 (synthesis fix 10): no scan work in
+            // background wakes (see refreshPlanAndValidate).
+            let appState = await UIApplication.shared.applicationState
+            if appState == .background { return }
+            #endif
             // Build 7 (review fix 6): validating from the very start
             // of the scan, including the network buildPlan window.
             self.setValidating(true)

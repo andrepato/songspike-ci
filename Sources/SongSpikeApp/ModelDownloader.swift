@@ -1497,11 +1497,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
         guard checkSpaceGate(tier: tier, notify: notify) else { return }
         startWatchdog()
-        // Build 10 (synthesis fix 4): create every remaining file's
-        // task NOW, in this process, before advancing — background
-        // wakes later only move/record files and resume these.
-        createRemainingTasks(session: session, tier: tier)
-        reconcileAndAdvance(session: session)
+        // Build 10 (synthesis fix 4): adopt any live tasks FIRST
+        // (so nothing is duplicated), then create every remaining
+        // file's task NOW, in this process — background wakes
+        // later only move/record files and resume these.
+        adoptLiveTasks(session: session) { [weak self] in
+            guard let self, self.isRunActive() else { return }
+            self.createRemainingTasks(session: session, tier: tier)
+            self.advanceToNextFile(session: session)
+        }
     }
 
     /// True when an error is a write that failed for lack of space —
@@ -1888,7 +1892,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// Reconciles the session's live tasks with the plan (the
     /// relaunch case) and advances: adopts live tasks into the
     /// registry, then begins the next incomplete file.
-    ///
+    private func reconcileAndAdvance(session: URLSession) {
+        adoptLiveTasks(session: session) { [weak self] in
+            self?.advanceToNextFile(session: session)
+        }
+    }
+
     /// Build 10 (synthesis fix 8 — adoption hygiene): a task is
     /// adopted ONLY when it is actually live (`.running` /
     /// `.suspended`) AND its `taskDescription` exactly names a
@@ -1898,12 +1907,16 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// F7). Duplicates for one file (an interrupted state left
     /// two): the one with more bytes received wins, the other is
     /// cancelled — its progress is superseded by the winner's.
-    private func reconcileAndAdvance(session: URLSession) {
+    private func adoptLiveTasks(session: URLSession, completion: @escaping () -> Void) {
         session.getAllTasks { [weak self] tasks in
-            guard let self else { return }
+            guard let self else {
+                completion()
+                return
+            }
             self.lock.lock()
             guard self.running, let tier = self.currentTier else {
                 self.lock.unlock()
+                completion()
                 return
             }
             // The plan's file keys for this tier.
@@ -1940,7 +1953,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             for duplicate in duplicates {
                 duplicate.cancel()
             }
-            self.advanceToNextFile(session: session)
+            completion()
         }
     }
 

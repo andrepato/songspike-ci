@@ -78,6 +78,32 @@ final class GenerationViewModel: ObservableObject {
     /// the app relaunches with everything already ready, the
     /// Create section surfaces it as a one-tap Continue.
     @Published private(set) var pendingCreateStyle: SongStyle?
+    /// Build 12: the pending intent's DERIVED wait state — which
+    /// download blocks it (named), what that download is verifiably
+    /// doing, and what the app does about it. Build 11 rendered
+    /// the intent with one unconditional line ("it starts
+    /// automatically when the downloads finish") even when the
+    /// awaited Gemma download had died in a previous process and
+    /// nothing was running — André's 2026-12-05 screenshot:
+    /// bundles ready, Stage Idle, a song "waiting" on nothing.
+    /// The wait is now derived (PendingWaitLogic, host-tested)
+    /// and reconciled: a dead wait restarts its download once per
+    /// launch, or says plainly that it stopped.
+    @Published private(set) var pendingWait: PendingWait?
+    /// Build 12: the one auto-restart a dead wait gets per launch
+    /// (a restart that also dies must surface, not loop).
+    private var pendingAutoRestartUsed = false
+    /// Build 12 (P1 first-launch honesty): until the user has
+    /// seen and accepted the setup statement (sizes, minutes per
+    /// song, app-open contract), NO download starts — not from
+    /// the models button, not from a Create tap. Existing users
+    /// (models on disk, or the flag set) never see it.
+    @Published private(set) var needsSetupIntro: Bool = false
+    private static let setupAcknowledgedKey = "songspike.setupAcknowledged.v1"
+    var setupAcknowledged: Bool {
+        UserDefaults.standard.bool(forKey: Self.setupAcknowledgedKey)
+            || modelsReady || gemmaReady
+    }
     /// Build 10: the style the user picked in the Create sheet —
     /// the chain's one choice. Remembered across the writing-model
     /// download auto-continue.
@@ -192,6 +218,52 @@ final class GenerationViewModel: ObservableObject {
             gemmaActive: gemmaSnapshot.isActive)
     }
 
+    /// Build 12: the pending intent's headline — names the
+    /// blocker and only promises automation while automation is
+    /// verifiably in flight (PendingWait.autoStartIsTruthful).
+    var pendingWaitHeadline: String? {
+        guard let style = pendingCreateStyle, let wait = pendingWait else { return nil }
+        switch (wait.blocker, wait.phase) {
+        case (.aceStep, .downloading):
+            return "Next: a \(style.name) song — waiting for the music models to download."
+        case (.aceStep, .verifying):
+            return "Next: a \(style.name) song — the music models are downloaded; their files are being verified."
+        case (.gemma, .downloading):
+            return "Next: a \(style.name) song — waiting for the writing model (Gemma) to download."
+        case (.gemma, .verifying):
+            return "Next: a \(style.name) song — the writing model is downloaded; its files are being verified."
+        case (.aceStep, .stalled(_)):
+            return "Next: a \(style.name) song — but the music-model download is not running."
+        case (.gemma, .stalled(_)):
+            return "Next: a \(style.name) song — but the writing-model download is not running."
+        }
+    }
+
+    /// Build 12: the pending intent's second line — what happens
+    /// next, truthfully: auto-start only while a download is
+    /// verifiably in flight; otherwise the restart the app just
+    /// performed, or the plain fact that it stopped and how to
+    /// resume it.
+    var pendingWaitDetail: String? {
+        guard let style = pendingCreateStyle, let wait = pendingWait else { return nil }
+        switch wait.action {
+        case .waitAuto:
+            return "It starts automatically when that finishes — no need to tap again."
+        case .restartGemma:
+            return "That download had stopped, so SongSpike restarted it. "
+                + "Your \(style.name) song starts automatically when it lands."
+        case .restartACE:
+            return "That download had stopped, so SongSpike restarted it. "
+                + "Your \(style.name) song starts automatically when it lands."
+        case .surfaceStalled:
+            if case .stalled(let reason) = wait.phase, let reason {
+                return "It stopped: \(reason)"
+            }
+            return "It stopped and did not restart on its own. "
+                + "Tap Create a song to try again, or Cancel to drop the request."
+        }
+    }
+
     /// A restored/pending intent whose downloads are all ready:
     /// the Create section offers "Make it now".
     var pendingCreateReady: Bool {
@@ -205,14 +277,65 @@ final class GenerationViewModel: ObservableObject {
     private func setPendingCreate(style: SongStyle) {
         pendingStyle = style
         pendingCreateStyle = style
+        pendingAutoRestartUsed = false
         PendingCreateStore.save(
             PendingCreateIntent(styleName: style.name, requestedAt: Date()),
             documentsDirectory: documentsDirectory)
+        recomputePendingWait()
     }
 
     private func clearPendingCreate() {
         pendingCreateStyle = nil
+        pendingWait = nil
         PendingCreateStore.clear(documentsDirectory: documentsDirectory)
+    }
+
+    /// Build 12: derive the pending intent's wait state from the
+    /// two downloaders' live snapshots, and RECONCILE it — a wait
+    /// whose download is not running is acted on (one restart per
+    /// launch), never just displayed. Called from both snapshot
+    /// handlers, from setPendingCreate, and at the end of launch
+    /// restore (display-only there: the restores' own emissions
+    /// drive the first action).
+    private func recomputePendingWait(allowAction: Bool = true) {
+        guard pendingCreateStyle != nil else {
+            if pendingWait != nil { pendingWait = nil }
+            return
+        }
+        let gemmaFailure: String? = {
+            if case .failed(let message) = gemmaSnapshot.status { return message }
+            return nil
+        }()
+        let wait = PendingWaitLogic.derive(
+            aceReady: modelsReady,
+            aceActive: downloadSnapshot.isActive,
+            aceValidating: downloadSnapshot.isValidating,
+            aceFraction: downloadSnapshot.overallFraction,
+            aceBytesDownloaded: downloadSnapshot.bytesDownloaded,
+            aceBytesTotal: downloadSnapshot.bytesTotal,
+            aceLiveBytesPerSecond: downloadSnapshot.liveBytesPerSecond,
+            gemmaReady: gemmaReady,
+            gemmaActive: gemmaSnapshot.isActive,
+            gemmaValidating: gemmaSnapshot.status == .validating,
+            gemmaFailure: gemmaFailure,
+            gemmaFraction: gemmaSnapshot.overallFraction,
+            gemmaBytesDownloaded: gemmaSnapshot.bytesDownloaded,
+            gemmaBytesTotal: gemmaSnapshot.bytesTotal,
+            gemmaLiveBytesPerSecond: gemmaSnapshot.liveBytesPerSecond,
+            autoRestartUsed: pendingAutoRestartUsed,
+            setupAcknowledged: setupAcknowledged)
+        if wait != pendingWait { pendingWait = wait }
+        guard allowAction, launchRestoreDone, let wait else { return }
+        switch wait.action {
+        case .restartGemma:
+            pendingAutoRestartUsed = true
+            gemmaDownloader.start(userInitiated: false)
+        case .restartACE:
+            pendingAutoRestartUsed = true
+            downloadModels()
+        case .waitAuto, .surfaceStalled:
+            break
+        }
     }
 
     /// The Create section's Cancel for a waiting intent.
@@ -355,6 +478,16 @@ final class GenerationViewModel: ObservableObject {
             pendingStyle = style
             pendingCreateStyle = style
         }
+        // Build 12 (P1 honesty): a fresh install sees the setup
+        // statement before anything downloads. Anyone with models
+        // on disk (or a past acknowledgement) never sees it.
+        needsSetupIntro = !setupAcknowledged
+        // Build 12: the restored intent's wait state is derived
+        // for display now; the restores' snapshot emissions (they
+        // arrive after this init) drive the first reconciliation
+        // action — a dead wait restarts its download from there,
+        // not from a half-restored init.
+        recomputePendingWait(allowAction: false)
         launchRestoreDone = true
     }
 
@@ -395,6 +528,10 @@ final class GenerationViewModel: ObservableObject {
                         self.createSong(style: style)
                     }
                 }
+                // Build 12: keep the intent's wait state (and its
+                // reconciliation) in step with this downloader.
+                self.refreshSetupIntro()
+                self.recomputePendingWait()
             }
         }
         downloader.onFinished = { [weak self] result in
@@ -425,6 +562,13 @@ final class GenerationViewModel: ObservableObject {
                     self.gemmaSnapshot = snapshot
                     self.gemmaReady = GemmaBundle.isDownloaded
                 }
+                // Build 12: the wait state derives from EVERY
+                // Gemma snapshot — including the .idle a relaunch
+                // produces after a previous process's failure
+                // (Build 11 only handled the terminal cases below,
+                // so that .idle stranded the intent forever).
+                self.refreshSetupIntro()
+                self.recomputePendingWait()
                 guard self.launchRestoreDone,
                       let style = self.pendingCreateStyle else { return }
                 switch snapshot.status {
@@ -477,8 +621,40 @@ final class GenerationViewModel: ObservableObject {
             errorMessage = capabilityMessage
             return
         }
+        // Build 12 (P1 honesty): the bundle download starts only
+        // from the setup statement's own button until that has
+        // been acknowledged — no path around it.
+        guard !needsSetupIntro else {
+            errorMessage = "See \u{201C}Before the first song\u{201D} at the top — "
+                + "the download starts from there, once you've seen what it involves."
+            return
+        }
         errorMessage = nil
         downloader.start(tier: tier)
+    }
+
+    /// Build 12 (P1 honesty): the setup statement's one button —
+    /// records the acknowledgement, then starts the bundle
+    /// download the statement described.
+    func acknowledgeSetupAndDownload() {
+        UserDefaults.standard.set(true, forKey: Self.setupAcknowledgedKey)
+        needsSetupIntro = false
+        downloadModels()
+    }
+
+    /// Build 12: keep the intro's visibility current — it exists
+    /// only while the setup is genuinely unacknowledged (the
+    /// computed check also turns true-positive once models land).
+    private func refreshSetupIntro() {
+        let show = !setupAcknowledged
+        if show != needsSetupIntro { needsSetupIntro = show }
+    }
+
+    /// Build 12: the models section's resume for a stopped
+    /// writing-model download (the Gemma state now has its own
+    /// visible line there — see ContentView).
+    func resumeGemmaDownload() {
+        gemmaDownloader.start()
     }
 
     /// Re-downloads just the file the integrity checks named as
@@ -596,7 +772,13 @@ final class GenerationViewModel: ObservableObject {
         let request = GenerationRequest(
             caption: caption,
             lyrics: lyrics,
-            durationSeconds: durationSeconds
+            durationSeconds: durationSeconds,
+            // Build 12 (P1 variety pack): a fresh seed per song —
+            // Builds ≤ 11 defaulted to 7 for every generation, so
+            // "Another" could sound like the same song (review
+            // A7). The run record below logs request.seed, so
+            // the draw stays traceable.
+            seed: SongSeed.next()
         )
         let tier = tier
         // Build 5 (fix 8): honest labelling — the pipeline is rebuilt
@@ -776,6 +958,16 @@ final class GenerationViewModel: ObservableObject {
             createFeedback = capabilityMessage
             return
         }
+        // Build 12 (P1 honesty): until the setup statement has
+        // been acknowledged, a Create tap points at it instead of
+        // starting — or queueing an intent behind — a multi-GB
+        // download the user hasn't seen the size of.
+        if needsSetupIntro {
+            createFeedback = "First, \u{201C}Before the first song\u{201D} at the top: "
+                + "SongSpike downloads its music models (about 9 GB) before the first song. "
+                + "Nothing downloads until you tap the button there."
+            return
+        }
         if downloadSnapshot.isActive || downloadSnapshot.isValidating {
             // The music models are on their way: keep the promise
             // (persisted intent) and say so — the ACE snapshot
@@ -951,6 +1143,11 @@ final class GenerationViewModel: ObservableObject {
         var displayTitle: String { title ?? url.deletingPathExtension().lastPathComponent }
     }
 
+    /// Build 12 (P1 My Songs): total bytes the library holds —
+    /// shown in the section footer (review O5: songs were kept
+    /// forever as multi-MB WAVs with no total and no delete).
+    @Published private(set) var createdSongsTotalBytes: Int64 = 0
+
     /// Rebuilds the list from Documents/Outputs: every WAV, newest
     /// first, with its sidecar title/style when present. Songs from
     /// before Build 10 have no sidecar and list by file name.
@@ -958,20 +1155,65 @@ final class GenerationViewModel: ObservableObject {
         let directory = outputsDirectory
         let entries = (try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
+        var total: Int64 = 0
         createdSongs = entries
             .filter { $0.pathExtension.lowercased() == "wav" }
             .map { url in
                 let sidecar = Self.readSongSidecar(wavURL: url)
-                let modified = (try? url.resourceValues(
-                    forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                let values = try? url.resourceValues(
+                    forKeys: [.contentModificationDateKey, .fileSizeKey])
+                total += Int64(values?.fileSize ?? 0)
                 return CreatedSong(
                     url: url,
                     title: sidecar?.title,
                     styleName: sidecar?.style,
-                    createdAt: modified ?? .distantPast)
+                    createdAt: values?.contentModificationDate ?? .distantPast)
             }
             .sorted { $0.createdAt > $1.createdAt }
+        createdSongsTotalBytes = total
+    }
+
+    /// Build 12 (P1 My Songs): delete a song — the WAV and its
+    /// title sidecar. If it was the on-screen result, the result
+    /// clears too (it would point at a missing file).
+    func deleteSong(_ song: CreatedSong) {
+        try? FileManager.default.removeItem(at: song.url)
+        try? FileManager.default.removeItem(at: Self.sidecarURL(for: song.url))
+        if lastOutputURL == song.url {
+            lastOutputURL = nil
+            lastSongTitle = nil
+            lastMetadataSummary = nil
+        }
+        refreshCreatedSongs()
+    }
+
+    /// Build 12 (P1 My Songs): rename a song — the sidecar title
+    /// is what the list (and the result headline) shows; the file
+    /// name itself never changes.
+    func renameSong(_ song: CreatedSong, to newTitle: String) {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Self.writeSongSidecar(
+            title: trimmed, style: song.styleName ?? "", wavURL: song.url)
+        if lastOutputURL == song.url { lastSongTitle = trimmed }
+        refreshCreatedSongs()
+    }
+
+    /// Build 12 (P1 Keep/Another): the result's ♥ Keep — the song
+    /// is already in My Songs (every finished WAV is listed
+    /// there); Keep simply closes the result so the loop returns
+    /// to Create. The run's measurement row stays in runs.csv;
+    /// clearing it here keeps the "Last run" evidence section for
+    /// runs that produced NO output, which is its purpose.
+    func keepLastSong() {
+        lastOutputURL = nil
+        lastSongTitle = nil
+        lastMetadataSummary = nil
+        lastMeasurementRow = nil
+        creatingTitle = nil
+        creatingLyrics = nil
+        refreshCreatedSongs()
     }
 
     private static func sidecarURL(for wavURL: URL) -> URL {
@@ -996,7 +1238,10 @@ final class GenerationViewModel: ObservableObject {
               let title = fields["title"] as? String else {
             return nil
         }
-        return (title, fields["style"] as? String)
+        // Build 12: a rename of a pre-sidecar song writes an
+        // empty style — read that back as no style, not a blank.
+        let style = (fields["style"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return (title, style)
     }
 
     // MARK: - Launch breadcrumb + background drain (Build 7)

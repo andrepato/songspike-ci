@@ -157,6 +157,205 @@ struct PendingCreateIntent: Codable, Equatable, Sendable {
     var requestedAt: Date
 }
 
+// MARK: - Per-song seed (Build 12 / P1 variety pack)
+
+/// Every generation gets a FRESH random seed. Builds ≤ 11 used
+/// the GenerationRequest default of 7 for every song ever made —
+/// same seed + a similar caption is how "Another" (and a different
+/// genre pick) could come back sounding like the same song
+/// (review A7). The seed is still recorded in the run record, so
+/// traceability survives; it is just no longer a constant.
+enum SongSeed {
+    static func next() -> Int {
+        Int.random(in: 1...2_147_483_647)
+    }
+}
+
+// MARK: - Persisted writing variation (Build 12 / P1 variety pack)
+
+/// The Gemma writing variation counter, persisted to disk.
+/// Builds ≤ 11 kept it in memory (GemmaSongwriter.tapCount), so
+/// every cold start reset the mood/theme rotation to its first
+/// pairing — the same "new" song ingredients after every relaunch
+/// (review A8). Persisted, the rotation advances across launches
+/// exactly as it does within a session.
+struct VariationState: Codable, Equatable, Sendable {
+    var counter: Int = 0
+}
+
+enum VariationStore {
+    static let fileName = "variation-state.json"
+
+    static func fileURL(documentsDirectory: URL) -> URL {
+        documentsDirectory.appendingPathComponent(fileName)
+    }
+
+    static func load(documentsDirectory: URL) -> VariationState {
+        guard let data = try? Data(contentsOf: fileURL(documentsDirectory: documentsDirectory)),
+              let state = try? JSONDecoder().decode(VariationState.self, from: data) else {
+            return VariationState()
+        }
+        return state
+    }
+
+    static func save(_ state: VariationState, documentsDirectory: URL) {
+        guard let data = try? JSONEncoder().encode(state) else { return }
+        try? data.write(to: fileURL(documentsDirectory: documentsDirectory), options: [.atomic])
+    }
+
+    /// Advance the rotation and persist the new value; returns the
+    /// variation to use for this song.
+    static func next(documentsDirectory: URL) -> Int {
+        var state = load(documentsDirectory: documentsDirectory)
+        state.counter += 1
+        save(state, documentsDirectory: documentsDirectory)
+        return state.counter
+    }
+}
+
+// MARK: - Pending-wait coherence (Build 12)
+
+/// Which unfinished download a pending create intent is actually
+/// waiting on — NAMED, never the generic plural "the downloads".
+enum PendingBlocker: Equatable, Sendable {
+    case aceStep
+    case gemma
+}
+
+/// What the awaited download is verifiably doing right now.
+enum PendingPhase: Equatable, Sendable {
+    /// A transfer is running; progress figures are live.
+    case downloading
+    /// Bytes are all on disk; hashes are being checked.
+    case verifying
+    /// NOT running, NOT complete: the wait is dead. The reason is
+    /// the downloader's own failure message when one survives in
+    /// this process, else nil (a previous process's failure
+    /// message does not persist — that gap is what stranded
+    /// André's Rock intent in Build 11).
+    case stalled(reason: String?)
+}
+
+/// What the app does about the wait — derived, so the UI copy and
+/// the reconciliation action can never disagree.
+enum PendingAction: Equatable, Sendable {
+    /// Genuinely in flight: "starts automatically" is truthful.
+    case waitAuto
+    /// Dead wait: restart the Gemma download (once per launch).
+    case restartGemma
+    /// Dead wait: restart the ACE-Step download (once per launch).
+    case restartACE
+    /// Dead wait, already auto-restarted once this launch (or the
+    /// setup intro has not been acknowledged): say so plainly and
+    /// let the user act — never loop, never lie about automation.
+    case surfaceStalled
+}
+
+struct PendingWait: Equatable, Sendable {
+    var blocker: PendingBlocker
+    var phase: PendingPhase
+    var action: PendingAction
+    /// Live progress of the blocker (0…1); -1 while unmeasurable.
+    var fraction: Double
+    var bytesDownloaded: Int64
+    var bytesTotal: Int64
+    var liveBytesPerSecond: Double
+
+    /// "Starts automatically when it lands" may only be said
+    /// while this is true.
+    var autoStartIsTruthful: Bool { action == .waitAuto }
+}
+
+/// Derives the pending intent's wait state from the two
+/// downloaders' primitive states. Returns nil when nothing is
+/// awaited (both ready — the caller starts or offers the chain).
+///
+/// Build 12 exists because Build 11 never derived this: the
+/// intent waited on "the downloads" as an undifferentiated whole,
+/// the Gemma downloader's failure lived only in process memory,
+/// and after a relaunch the intent could wait forever on a
+/// download that was not running, with the UI still promising it
+/// "starts automatically when the downloads finish" (André's
+/// 2026-12-05 screenshot: ACE ready, Gemma missing, Stage Idle,
+/// nothing on screen downloading).
+enum PendingWaitLogic {
+    static func derive(
+        aceReady: Bool,
+        aceActive: Bool,
+        aceValidating: Bool,
+        aceFraction: Double,
+        aceBytesDownloaded: Int64,
+        aceBytesTotal: Int64,
+        aceLiveBytesPerSecond: Double,
+        gemmaReady: Bool,
+        gemmaActive: Bool,
+        gemmaValidating: Bool,
+        gemmaFailure: String?,
+        gemmaFraction: Double,
+        gemmaBytesDownloaded: Int64,
+        gemmaBytesTotal: Int64,
+        gemmaLiveBytesPerSecond: Double,
+        autoRestartUsed: Bool,
+        setupAcknowledged: Bool
+    ) -> PendingWait? {
+        if !aceReady {
+            if aceActive || aceValidating {
+                return PendingWait(
+                    blocker: .aceStep,
+                    // Verifying is its own phase (P1): the final
+                    // hash drain (all bytes landed, checks running)
+                    // and standalone validation scans. Mid-download
+                    // per-file checks still read as downloading.
+                    phase: (aceValidating && !aceActive)
+                        || (aceValidating && aceFraction >= 0.999)
+                        ? .verifying : .downloading,
+                    action: .waitAuto,
+                    fraction: aceFraction,
+                    bytesDownloaded: aceBytesDownloaded,
+                    bytesTotal: aceBytesTotal,
+                    liveBytesPerSecond: aceLiveBytesPerSecond)
+            }
+            return PendingWait(
+                blocker: .aceStep,
+                phase: .stalled(reason: nil),
+                action: (autoRestartUsed || !setupAcknowledged) ? .surfaceStalled : .restartACE,
+                fraction: aceFraction,
+                bytesDownloaded: aceBytesDownloaded,
+                bytesTotal: aceBytesTotal,
+                liveBytesPerSecond: -1)
+        }
+        if !gemmaReady {
+            if gemmaActive || gemmaValidating {
+                return PendingWait(
+                    blocker: .gemma,
+                    phase: (gemmaValidating && gemmaFraction >= 0.999)
+                        || (gemmaValidating && !gemmaActive)
+                        ? .verifying : .downloading,
+                    action: .waitAuto,
+                    fraction: gemmaFraction,
+                    bytesDownloaded: gemmaBytesDownloaded,
+                    bytesTotal: gemmaBytesTotal,
+                    liveBytesPerSecond: gemmaLiveBytesPerSecond)
+            }
+            return PendingWait(
+                blocker: .gemma,
+                phase: .stalled(reason: gemmaFailure),
+                // A failure delivered in THIS process (reason
+                // present) is handled by the snapshot handler's
+                // own clear-and-explain path — never auto-restart
+                // over it. A reason-less stall is a previous
+                // process's death: that one gets the restart.
+                action: gemmaFailure != nil || autoRestartUsed || !setupAcknowledged
+                    ? .surfaceStalled : .restartGemma,
+                fraction: gemmaFraction,
+                bytesDownloaded: gemmaBytesDownloaded,
+                bytesTotal: gemmaBytesTotal,
+                liveBytesPerSecond: -1)
+        }
+        return nil
+    }
+}
+
 enum PendingCreateStore {
     static let fileName = "pending-create.json"
 

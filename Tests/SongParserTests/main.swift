@@ -133,6 +133,78 @@ for style in SongStyle.all where style.name != "Viking Metal" {
             != GemmaPersona.prompt(style: style, variation: 1))
 }
 
+
+// MARK: - Build 12: per-style moods (P1 variety pack)
+
+for style in SongStyle.all {
+    check("style has own moods \(style.name)", style.moods.count >= 3)
+    let p = GemmaPersona.prompt(style: style, variation: 0)
+    check("prompt mood comes from the style's set \(style.name)",
+          style.moods.contains { p.contains($0) })
+}
+let rock = SongStyle.all.first { $0.name == "Rock" }!
+let jazz = SongStyle.all.first { $0.name == "Jazz" }!
+check("per-style mood sets actually differ", rock.moods != jazz.moods
+      && rock.moods != SongStyle.vikingMetal.moods)
+
+// MARK: - Build 12: shortened lyric template (Claude P4)
+
+for style in SongStyle.all {
+    let p = GemmaPersona.prompt(style: style, variation: 0)
+    check("template asks for ~14 lines \(style.name)", p.contains("about 14 sung lines"))
+    check("template has no bridge \(style.name)", !p.contains("[Bridge]"))
+}
+
+// MARK: - Build 12: lyric hygiene (P1.13)
+
+let messyHygiene = """
+    TITLE: Marker Mess
+    STYLE: rock, electric guitar, female vocals, 120 bpm
+    LYRICS:
+    **[Intro]**
+    **Cold** wind rising
+    [Chorus]
+    [Chorus]
+    Sing it **loud** tonight
+    - with a list dash
+    Verse 2
+    Second verse line
+    ---
+    [Outro]
+    One last line
+    """
+if let song = SongParser.parse(messyHygiene) {
+    check("hygiene: markdown bold stripped from lines",
+          !song.lyrics.contains("**"))
+    check("hygiene: intro marker canonicalised",
+          song.lyrics.contains("[Intro]"))
+    check("hygiene: consecutive duplicate chorus collapsed",
+          song.lyrics.components(separatedBy: "[Chorus]").count == 2)
+    check("hygiene: bare 'Verse 2' becomes [Verse 2]",
+          song.lyrics.contains("[Verse 2]"))
+    check("hygiene: separator line dropped",
+          !song.lyrics.contains("---"))
+    check("hygiene: list dash stripped",
+          song.lyrics.contains("with a list dash"))
+} else {
+    check("hygiene: messy output still parses", false)
+}
+
+// Over-length output is capped at 24 sung lines (60 s cannot
+// sing more), cut at a section boundary.
+var longRaw = "TITLE: Long\nSTYLE: pop, bright synths, female vocals, 120 bpm\nLYRICS:\n[Verse]\n"
+for i in 1...40 { longRaw += "sung line number \(i)\n" }
+longRaw += "[Chorus]\nlate chorus line\n"
+if let song = SongParser.parse(longRaw) {
+    let sung = song.lyrics.components(separatedBy: "\n")
+        .filter { !$0.hasPrefix("[") }
+    check("hygiene: sung lines capped at 24", sung.count == 24)
+    check("hygiene: late section beyond the cap is gone",
+          !song.lyrics.contains("late chorus line"))
+} else {
+    check("hygiene: long output still parses", false)
+}
+
 if failures > 0 {
     print("\(failures) FAILURE(S)")
     exit(1)

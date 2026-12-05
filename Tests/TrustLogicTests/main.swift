@@ -142,6 +142,95 @@ let noLive = SourceRacer.reportedSource(
 check(noLive.source == .hfMirror && noLive.bytesPerSecond == 5_000_000,
       "reportedSource: no live task → race state as before")
 
+
+// MARK: - Build 12: per-song seed (P1 variety pack)
+
+let seedDraws = (0..<200).map { _ in SongSeed.next() }
+check(seedDraws.allSatisfy { (1...2_147_483_647).contains($0) },
+      "seed: every draw inside the engine's positive range")
+check(Set(seedDraws).count > 190,
+      "seed: draws are effectively unique (no constant seed)")
+
+// MARK: - Build 12: persisted variation rotation (P1 / A8)
+
+let variationDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("variation-tests-\(UUID().uuidString)")
+try? FileManager.default.createDirectory(at: variationDir, withIntermediateDirectories: true)
+check(VariationStore.load(documentsDirectory: variationDir).counter == 0,
+      "variation: fresh store starts at 0")
+check(VariationStore.next(documentsDirectory: variationDir) == 1,
+      "variation: first next() is 1")
+check(VariationStore.next(documentsDirectory: variationDir) == 2,
+      "variation: second next() is 2")
+// A "relaunch" is a fresh load from disk — the rotation must
+// continue, not restart (the Build ≤11 in-memory tapCount bug).
+check(VariationStore.load(documentsDirectory: variationDir).counter == 2,
+      "variation: persisted counter survives a fresh load (relaunch)")
+check(VariationStore.next(documentsDirectory: variationDir) == 3,
+      "variation: post-relaunch next() continues at 3")
+
+// MARK: - Build 12: pending-wait coherence matrix
+//
+// intent x downloader states -> (blocker, phase, action).
+// The Build 11 screenshot state is the first row: ACE ready,
+// Gemma neither ready nor running, no in-process failure.
+
+func wait(
+    aceReady: Bool = true, aceActive: Bool = false, aceValidating: Bool = false,
+    aceFraction: Double = 1,
+    gemmaReady: Bool = false, gemmaActive: Bool = false, gemmaValidating: Bool = false,
+    gemmaFailure: String? = nil, gemmaFraction: Double = 0,
+    autoRestartUsed: Bool = false, setupAcknowledged: Bool = true
+) -> PendingWait? {
+    PendingWaitLogic.derive(
+        aceReady: aceReady, aceActive: aceActive, aceValidating: aceValidating,
+        aceFraction: aceFraction, aceBytesDownloaded: 0, aceBytesTotal: 0,
+        aceLiveBytesPerSecond: -1,
+        gemmaReady: gemmaReady, gemmaActive: gemmaActive,
+        gemmaValidating: gemmaValidating, gemmaFailure: gemmaFailure,
+        gemmaFraction: gemmaFraction, gemmaBytesDownloaded: 0, gemmaBytesTotal: 0,
+        gemmaLiveBytesPerSecond: -1,
+        autoRestartUsed: autoRestartUsed, setupAcknowledged: setupAcknowledged)
+}
+
+let screenshotState = wait()
+check(screenshotState?.blocker == .gemma
+      && screenshotState?.phase == .stalled(reason: nil)
+      && screenshotState?.action == .restartGemma
+      && screenshotState?.autoStartIsTruthful == false,
+      "wait: screenshot state (ACE ready, Gemma dead) -> gemma/stalled/restart, auto-start NOT truthful")
+check(wait(autoRestartUsed: true)?.action == .surfaceStalled,
+      "wait: dead Gemma wait after the one restart -> surface, never loop")
+check(wait(setupAcknowledged: false)?.action == .surfaceStalled,
+      "wait: dead wait before setup acknowledgement -> surface (honesty gate wins)")
+let gemmaDL = wait(gemmaActive: true, gemmaFraction: 0.4)
+check(gemmaDL?.phase == .downloading && gemmaDL?.action == .waitAuto
+      && gemmaDL?.autoStartIsTruthful == true,
+      "wait: Gemma downloading -> downloading/waitAuto, auto-start truthful")
+let gemmaVer = wait(gemmaActive: true, gemmaValidating: true, gemmaFraction: 1)
+check(gemmaVer?.phase == .verifying && gemmaVer?.action == .waitAuto,
+      "wait: Gemma hash drain (fraction 1, validating) -> verifying phase, not downloading")
+let gemmaFailed = wait(gemmaFailure: "Download stalled")
+check(gemmaFailed?.phase == .stalled(reason: "Download stalled")
+      && gemmaFailed?.action == .surfaceStalled,
+      "wait: in-process Gemma failure -> stalled WITH reason, no auto-restart over it")
+check(wait(gemmaReady: true) == nil,
+      "wait: both ready -> no wait state (chain starts / Make it now)")
+let aceDL = wait(aceReady: false, aceActive: true, aceFraction: 0.5, gemmaReady: false)
+check(aceDL?.blocker == .aceStep && aceDL?.phase == .downloading && aceDL?.action == .waitAuto,
+      "wait: ACE is the first blocker while it downloads (Gemma not reached)")
+let aceVer = wait(aceReady: false, aceValidating: true, aceFraction: 1)
+check(aceVer?.blocker == .aceStep && aceVer?.phase == .verifying,
+      "wait: ACE validation scan -> verifying phase on the ACE blocker")
+let aceDead = wait(aceReady: false)
+check(aceDead?.blocker == .aceStep && aceDead?.action == .restartACE,
+      "wait: ACE dead (not ready, not running) -> restartACE")
+check(wait(aceReady: false, autoRestartUsed: true)?.action == .surfaceStalled,
+      "wait: ACE dead after the one restart -> surface")
+let aceFirst = wait(aceReady: false, gemmaActive: true)
+check(aceFirst?.blocker == .aceStep,
+      "wait: ACE named first even while Gemma happens to be active")
+
 if failures > 0 {
     print("\n\(failures) FAILURE(S)")
     exit(1)

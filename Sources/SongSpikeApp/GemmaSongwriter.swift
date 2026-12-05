@@ -118,6 +118,10 @@ final class GemmaSongwriter: @unchecked Sendable {
     static let shared = GemmaSongwriter()
 
     private let lock = NSLock()
+    /// Build 12 (P1): the in-memory counter is only a fallback —
+    /// the authoritative variation lives in VariationStore
+    /// (persisted), so the mood/theme rotation no longer resets
+    /// to its first pairing at every cold start (review A8).
     private var tapCount = 0
 
     /// Estimated resident footprint of the 4-bit model: the weights
@@ -151,8 +155,12 @@ final class GemmaSongwriter: @unchecked Sendable {
                 availableMB: Int(available / 1_000_000))
         }
 
+        // Build 12 (P1): advance the PERSISTED rotation — a
+        // relaunch continues where the last song left off instead
+        // of restarting the mood/theme cycle (review A8).
+        let persistedVariation = VariationStore.next(documentsDirectory: documentsDirectory)
         let variation = lock.withLock {
-            tapCount += 1
+            tapCount = max(tapCount + 1, persistedVariation)
             return tapCount
         }
         let temperature: Float = [0.85, 0.95, 1.0][variation % 3]

@@ -13,10 +13,16 @@ struct ContentView: View {
     @StateObject private var player = AudioPlayer()
     /// Build 10: the Create button's one question — the style sheet.
     @State private var showingStylePicker = false
+    /// Build 12 (P1 My Songs): the song being renamed, if any.
+    @State private var renamingSong: GenerationViewModel.CreatedSong?
+    @State private var renameText = ""
 
     var body: some View {
         NavigationStack {
             Form {
+                if viewModel.needsSetupIntro {
+                    setupIntroSection
+                }
                 modelsSection
                 createSection
                 if let errorMessage = viewModel.errorMessage {
@@ -92,10 +98,60 @@ struct ContentView: View {
             .sheet(isPresented: $showingStylePicker) {
                 stylePickerSheet
             }
+            .alert("Rename song", isPresented: Binding(
+                get: { renamingSong != nil },
+                set: { if !$0 { renamingSong = nil } }
+            )) {
+                TextField("Title", text: $renameText)
+                Button("Save") {
+                    if let song = renamingSong {
+                        viewModel.renameSong(song, to: renameText)
+                    }
+                    renamingSong = nil
+                }
+                Button("Cancel", role: .cancel) { renamingSong = nil }
+            }
         }
     }
 
     // MARK: - Sections
+
+    /// Build 12 (P1 first-launch honesty): ONE screen, before any
+    /// download, stating what the app needs — sizes, minutes per
+    /// song, the app-open contract, the offline promise — with the
+    /// download starting only from this section's explicit tap.
+    /// No surprise walls after commitment (review O7). On a
+    /// capability-unsupported device the refusal stands here
+    /// instead of a download offer (Build 11 gate, coordinated).
+    private var setupIntroSection: some View {
+        Section("Before the first song") {
+            Text("SongSpike writes and performs songs entirely on this device — "
+                + "nothing is uploaded, and after setup everything works offline.")
+                .font(.footnote)
+            Text("• Music models: a one-time download of about 9 GB"
+                + (viewModel.capability.preferredTier == .int4
+                    ? " (this device uses the smaller int4 planner, picked for its memory size)."
+                    : "."))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text("• Writing model (Gemma): a further download of about 0.8 GB, "
+                + "taken when you first tap Create a song.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text("• Each song then takes a few minutes to make, with the app open.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if !viewModel.capability.isSupported {
+                Text(viewModel.capabilityMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            } else {
+                Button("Download the music models") {
+                    viewModel.acknowledgeSetupAndDownload()
+                }
+            }
+        }
+    }
 
     private var modelsSection: some View {
         Section("Model bundles") {
@@ -113,7 +169,14 @@ struct ContentView: View {
                     }
                 }
             } else if viewModel.modelsReady {
-                Label("Bundles ready (\(viewModel.tier.rawValue) tier)", systemImage: "checkmark.circle")
+                // Build 12 (P1 verification-state fix): "ready"
+                // and "verifying" are different truths — while the
+                // launch/repair scan is checking the ready files,
+                // the label says so instead of a bare ready.
+                Label(viewModel.downloadSnapshot.isValidating
+                        ? "Bundles ready (\(viewModel.tier.rawValue) tier) — verifying files…"
+                        : "Bundles ready (\(viewModel.tier.rawValue) tier)",
+                      systemImage: "checkmark.circle")
             } else if viewModel.showDownloadProgress {
                 downloadProgress
             } else if !viewModel.capability.isSupported {
@@ -128,11 +191,12 @@ struct ContentView: View {
                     viewModel.downloadModels()
                 }
             }
-            if viewModel.downloadSnapshot.isValidating {
-                Text("Verifying model files…")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
+            // Build 12: the writing model gets its OWN line here
+            // — Build 11's section spoke only for ACE-Step, so
+            // "Bundles ready" could stand on screen while the
+            // missing piece was Gemma and nothing anywhere said
+            // so (André's 2026-12-05 screenshot).
+            gemmaStateRow
             // Build 10: the tier picker left the UI with the other
             // manual controls (André: "delete the other stuff in
             // the UI") — the tier stays an internal engine default
@@ -145,6 +209,48 @@ struct ContentView: View {
                     Text(preference.label).tag(preference)
                 }
             }
+        }
+    }
+
+    /// Build 12: the writing model's state, always visible in the
+    /// model section — ready, in flight (with progress), stopped
+    /// (with the reason and a Resume), or not yet downloaded.
+    @ViewBuilder
+    private var gemmaStateRow: some View {
+        if viewModel.gemmaReady {
+            Label("Writing model ready (Gemma)", systemImage: "checkmark.circle")
+                .font(.footnote)
+        } else if viewModel.gemmaSnapshot.isActive {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(viewModel.gemmaSnapshot.status == .validating
+                        ? "Writing model (Gemma): verifying…"
+                        : "Writing model (Gemma): downloading…")
+                    .font(.footnote)
+                ProgressView(value: viewModel.gemmaSnapshot.overallFraction)
+                Text("\(Int(viewModel.gemmaSnapshot.overallFraction * 100))% — "
+                    + "\(Self.formatBytes(viewModel.gemmaSnapshot.bytesDownloaded)) of \(Self.formatBytes(viewModel.gemmaSnapshot.bytesTotal))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if case .failed(let message) = viewModel.gemmaSnapshot.status {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Writing model download stopped: \(message)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button("Resume writing-model download") {
+                    viewModel.resumeGemmaDownload()
+                }
+                .font(.footnote)
+            }
+        } else if case .insufficientSpace = viewModel.gemmaSnapshot.status {
+            Text("Writing model (Gemma): not enough free space to download it.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else {
+            Text("Writing model (Gemma): not downloaded yet (≈ 0.8 GB) — "
+                + "it downloads when you first tap Create a song.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -177,6 +283,13 @@ struct ContentView: View {
                     .font(.headline)
             } else if snapshot.status == .complete {
                 Text("Download complete")
+                    .font(.headline)
+            } else if snapshot.isValidating {
+                // Build 12 (P1 verification-state fix): the final
+                // hash drain is its OWN headline — never generic
+                // downloading, never the plain download button
+                // (review A11's remaining surface).
+                Text("Verifying — almost done")
                     .font(.headline)
             } else if snapshot.status == .downloading, let repairFile = snapshot.repairFileName {
                 // Build 4: a re-download triggered by the repair
@@ -394,11 +507,45 @@ struct ContentView: View {
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
-            if let pending = viewModel.pendingCreateStyle {
-                HStack {
-                    Text("Next: a \(pending.name) song — it starts automatically when the downloads finish.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+            if viewModel.pendingCreateStyle != nil {
+                // Build 12: the wait is rendered from the DERIVED
+                // state (PendingWaitLogic) — the blocker is named,
+                // its live progress shows here, and "starts
+                // automatically" is said ONLY while a download is
+                // verifiably in flight. Build 11's unconditional
+                // "starts automatically when the downloads finish"
+                // over a dead Gemma wait is the exact screen André
+                // screenshotted on 2026-12-05.
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let headline = viewModel.pendingWaitHeadline {
+                            Text(headline)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let wait = viewModel.pendingWait {
+                            if wait.phase == .downloading, wait.fraction >= 0 {
+                                ProgressView(value: wait.fraction)
+                                Text("\(Int(wait.fraction * 100))% — "
+                                    + "\(Self.formatBytes(wait.bytesDownloaded)) of \(Self.formatBytes(wait.bytesTotal))"
+                                    + (wait.liveBytesPerSecond > 0
+                                        ? " · \(SourceRaceResult.formatSpeed(wait.liveBytesPerSecond))"
+                                        : ""))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if wait.phase == .verifying {
+                                Text("Checking the downloaded files — "
+                                    + "your song starts when the check passes.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if let detail = viewModel.pendingWaitDetail {
+                            Text(detail)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     Button("Cancel") {
                         viewModel.cancelPendingCreate()
@@ -529,9 +676,11 @@ struct ContentView: View {
     }
 
     /// Build 10: My Songs — every created song, newest first,
-    /// tap to play.
+    /// tap to play. Build 12 (P1): a real library — share,
+    /// rename, delete (swipe), and the storage total in the
+    /// footer (review O5).
     private var mySongsSection: some View {
-        Section("My songs") {
+        Section {
             ForEach(viewModel.createdSongs) { song in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -544,6 +693,9 @@ struct ContentView: View {
                         }
                     }
                     Spacer()
+                    ShareLink(item: song.url) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
                     Button(player.loadedURL == song.url && player.isPlaying ? "Pause" : "Play") {
                         if player.loadedURL == song.url {
                             player.togglePlayPause()
@@ -553,7 +705,22 @@ struct ContentView: View {
                         }
                     }
                 }
+                .swipeActions(edge: .trailing) {
+                    Button("Delete", role: .destructive) {
+                        if player.loadedURL == song.url { player.stop() }
+                        viewModel.deleteSong(song)
+                    }
+                    Button("Rename") {
+                        renameText = song.displayTitle
+                        renamingSong = song
+                    }
+                    .tint(.blue)
+                }
             }
+        } header: {
+            Text("My songs")
+        } footer: {
+            Text("Storage used: \(Self.formatBytes(viewModel.createdSongsTotalBytes))")
         }
     }
 
@@ -592,6 +759,21 @@ struct ContentView: View {
                 Text(metadata)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            }
+            // Build 12 (P1): the concept's literal core loop —
+            // exactly two reactions to a finished song (CONCEPT-
+            // APP.md): ♥ Keep (it's in My Songs; the result
+            // closes) and Another (straight back to the one style
+            // choice). No extra controls.
+            HStack(spacing: 16) {
+                Button("♥ Keep") {
+                    viewModel.keepLastSong()
+                }
+                .font(.headline)
+                Button("Another") {
+                    showingStylePicker = true
+                }
+                .font(.headline)
             }
             HStack(spacing: 16) {
                 Button(player.isPlaying ? "Pause" : "Play") {

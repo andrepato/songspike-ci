@@ -83,16 +83,100 @@ enum SongParser {
 
         guard !cleanTitle.isEmpty, cleanTitle.count <= 120 else { return nil }
         guard cleanCaption.count >= 10 else { return nil }
+        // Build 12 (P1 lyric hygiene): the lyrics are cleaned
+        // BEFORE the guards, so what is measured is what is sung —
+        // markdown artefacts stripped, section markers
+        // canonicalised, duplicates collapsed, length capped at
+        // what 60 s can actually sing (Claude P4).
+        let cleanedLyrics = Self.cleanLyrics(lyrics)
         // Lyrics must carry at least one [Section] marker and be more
         // than a stub — ACE-Step sings what it is given.
-        guard lyrics.count >= 40,
-              lyrics.range(of: #"\[.+?\]"#, options: .regularExpression) != nil
+        guard cleanedLyrics.count >= 40,
+              cleanedLyrics.range(of: #"\[.+?\]"#, options: .regularExpression) != nil
         else { return nil }
 
         return WrittenSong(
             title: cleanTitle,
             caption: cleanCaption,
-            lyrics: lyrics)
+            lyrics: cleanedLyrics)
+    }
+
+    // MARK: - Lyric hygiene (Build 12)
+
+    /// Canonical spellings for the section markers ACE-Step
+    /// understands; anything else in brackets is left alone.
+    private static let sectionNames: [String: String] = [
+        "intro": "Intro", "verse": "Verse", "chorus": "Chorus",
+        "bridge": "Bridge", "outro": "Outro", "hook": "Hook",
+        "refrain": "Refrain", "pre-chorus": "Pre-Chorus",
+        "prechorus": "Pre-Chorus",
+    ]
+
+    /// Cleans raw lyric lines for performance and display:
+    /// - strips markdown emphasis (`**`, `__`), heading/quote/
+    ///   list prefixes and separator lines — Gemma's markdown
+    ///   habits must not be SUNG (Claude P4 / synthesis P1.13);
+    /// - canonicalises section markers: `Verse 2`, `(Chorus)`,
+    ///   `**[Chorus]**` all become `[Chorus]` / `[Verse 2]`;
+    /// - collapses CONSECUTIVE duplicate markers (a doubled
+    ///   `[Chorus]` header is a common 1B artefact);
+    /// - caps the result at 24 sung lines, cutting at a section
+    ///   boundary — the prompt template now asks for ~14 lines,
+    ///   and this is the safety net when the model writes long.
+    static func cleanLyrics(_ raw: String) -> String {
+        var out: [String] = []
+        var lastMarker: String?
+        var sungLines = 0
+        for rawLine in raw.components(separatedBy: "\n") {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            line = line.replacingOccurrences(of: "**", with: "")
+            line = line.replacingOccurrences(of: "__", with: "")
+            // Separator / rule lines carry no lyric.
+            if line.isEmpty || line.allSatisfy({ "-=*_~ ".contains($0) }) {
+                continue
+            }
+            if let marker = canonicalMarker(line) {
+                if marker == lastMarker { continue }
+                lastMarker = marker
+                out.append(marker)
+                continue
+            }
+            // Heading / quote / list prefixes on lyric lines.
+            line = line.trimmingCharacters(in: CharacterSet(charactersIn: "#> \t"))
+            if line.hasPrefix("- ") || line.hasPrefix("• ") {
+                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+            if line.isEmpty { continue }
+            sungLines += 1
+            if sungLines > 24 {
+                // Past the cap: drop this line and any later
+                // section that would start a new block — the cut
+                // lands on the section boundary already emitted.
+                continue
+            }
+            lastMarker = nil
+            out.append(line)
+        }
+        // A trailing marker with nothing under it sings nothing.
+        while let last = out.last, canonicalMarker(last) != nil, out.count > 1 {
+            out.removeLast()
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// "[chorus]", "Verse 2", "(Bridge)", "CHORUS:" → the
+    /// canonical "[Chorus]" form; nil when the line is not a
+    /// bare section marker.
+    private static func canonicalMarker(_ line: String) -> String? {
+        var text = line.lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]():. \t"))
+        var number = ""
+        if let match = text.range(of: #"\s+(\d+)$"#, options: .regularExpression) {
+            number = " " + text[match].trimmingCharacters(in: .whitespaces)
+            text = String(text[..<match.lowerBound])
+        }
+        guard let name = sectionNames[text] else { return nil }
+        return "[\(name)\(number)]"
     }
 
     /// "Title: Storm Daughter" → "Storm Daughter" when the line's
@@ -157,9 +241,9 @@ enum GemmaPersona {
             Write ONE brand-new song for Astrid Storm.
             Mood: \(mood).
             Theme: \(theme).
-            The song is performed at 60 seconds, so keep the lyrics tight: \
-            an intro line, two short verses and a big repeatable chorus, \
-            plus a short bridge if it fits.
+            The song is performed at 60 seconds, so the lyrics must be \
+            SHORT — about 14 sung lines in total. Every line gets sung, \
+            so make each one count; a longer lyric is rushed or cut off.
 
             Output EXACTLY this format and nothing else:
 
@@ -168,7 +252,7 @@ enum GemmaPersona {
             type, genre, instruments, mood, tempo like 148 bpm, key like D minor>
             LYRICS:
             [Intro]
-            <one or two short lines>
+            <one short line>
             [Verse]
             <four short lines>
             [Chorus]
@@ -177,8 +261,6 @@ enum GemmaPersona {
             <four short lines>
             [Chorus]
             <the chorus again>
-            [Bridge]
-            <two short lines>
             [Outro]
             <one closing line>
             """
@@ -215,6 +297,11 @@ struct SongStyle: Sendable, Equatable, Identifiable {
     var register: String
     /// Rotating themes for this style.
     var themes: [String]
+    /// Build 12 (P1 variety pack): this style's OWN mood set.
+    /// Builds ≤ 11 drew every style's mood from the one global
+    /// GemmaPersona rotation, so a Jazz tap could be steered by
+    /// "vengeful and proud" — moods now fit the style picked.
+    var moods: [String]
 
     var id: String { name }
 
@@ -222,7 +309,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
         name: "Viking Metal",
         captionTags: "female-fronted symphonic heavy metal, gritty alto vocals, war drums, choirs, distorted guitars",
         register: "Norse storms, the sea, ravens, hammers, winter and honour",
-        themes: GemmaPersona.themes)
+        themes: GemmaPersona.themes,
+        moods: GemmaPersona.moods)
 
     static let all: [SongStyle] = [
         vikingMetal,
@@ -233,7 +321,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["a last road trip before the town changes forever",
                      "the singer who quit her job on stage",
                      "two friends racing the sunrise in an old car",
-                     "a small-town band's one big night"]),
+                     "a small-town band's one big night"],
+            moods: ["defiant and loud", "nostalgic and free", "reckless and joyful", "proud and anthemic"]),
         SongStyle(
             name: "Pop",
             captionTags: "catchy pop, bright synths, dance beat, clear female vocals",
@@ -241,7 +330,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["a crush who works at the corner café",
                      "dancing in the kitchen at midnight",
                      "the best summer of our lives",
-                     "a text message that changed everything"]),
+                     "a text message that changed everything"],
+            moods: ["bright and giddy", "playful and teasing", "heartfelt and sunny", "bittersweet and catchy"]),
         SongStyle(
             name: "Folk Ballad",
             captionTags: "acoustic folk ballad, fingerpicked guitar, soft female vocals, harmonica",
@@ -249,7 +339,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["a grandmother's letter found in an attic",
                      "the ferryman who rows the same river every dawn",
                      "a village that plants a tree for every child",
-                     "coming home after ten years away"]),
+                     "coming home after ten years away"],
+            moods: ["tender and reflective", "wistful and warm", "quietly hopeful", "bittersweet and plain-spoken"]),
         SongStyle(
             name: "Electronic",
             captionTags: "electronic dance, pulsing synths, four-on-the-floor beat, processed female vocals",
@@ -257,7 +348,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["a city that only wakes up at 3 a.m.",
                      "falling in love with a voice on the radio",
                      "the last train made of light",
-                     "a robot learning to dance"]),
+                     "a robot learning to dance"],
+            moods: ["euphoric and pulsing", "dreamy and neon-lit", "playful and futuristic", "melancholic at 3 a.m."]),
         SongStyle(
             name: "Hip-Hop",
             captionTags: "hip-hop, deep bass, crisp drums, confident female rap verses and a sung hook",
@@ -265,7 +357,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["building something from nothing on her own block",
                      "the underdog who kept every receipt",
                      "a grandmother's advice turned into a motto",
-                     "winning quietly while they talked loudly"]),
+                     "winning quietly while they talked loudly"],
+            moods: ["confident and cool", "sharp and playful", "triumphant and understated", "hungry and focused"]),
         SongStyle(
             name: "Jazz",
             captionTags: "smoky jazz, brushed drums, double bass, piano, sultry female vocals",
@@ -273,7 +366,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["the pianist who plays one song for one stranger nightly",
                      "rain on a hotel window in a strange city",
                      "a love affair conducted entirely in glances",
-                     "the last set before the club closes forever"]),
+                     "the last set before the club closes forever"],
+            moods: ["smoky and wistful", "witty and bittersweet", "sultry and slow", "warm and nostalgic"]),
         SongStyle(
             name: "Blues",
             captionTags: "electric blues, slide guitar, harmonica, raw female vocals",
@@ -281,7 +375,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["the train that left without her, and why she's glad",
                      "a landlord, a leaky roof and one good guitar",
                      "the river took the road but not the song",
-                     "loving a gambler with open eyes"]),
+                     "loving a gambler with open eyes"],
+            moods: ["raw and wry", "weary and warm", "defiant and tender", "rueful and grinning"]),
         SongStyle(
             name: "Country",
             captionTags: "modern country, acoustic guitar, fiddle, warm female vocals",
@@ -289,7 +384,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["her father's truck and the roads it taught her",
                      "a county fair first kiss",
                      "the dog who waited at the gate every day",
-                     "leaving town with the radio loud"]),
+                     "leaving town with the radio loud"],
+            moods: ["warm and hopeful", "nostalgic and sunlit", "proud and tender", "bittersweet and free"]),
         SongStyle(
             name: "Cinematic",
             captionTags: "cinematic orchestral, sweeping strings, piano, ethereal female vocals",
@@ -297,7 +393,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["a lighthouse keeper watching the storm of the century",
                      "two climbers and one rope on a white mountain",
                      "the letter delivered fifty years late",
-                     "a city rising from the sea at dawn"]),
+                     "a city rising from the sea at dawn"],
+            moods: ["vast and emotional", "hopeful and soaring", "solemn and beautiful", "quiet, then overwhelming"]),
         SongStyle(
             name: "Punk",
             captionTags: "punk rock, fast guitars, shouted female vocals, raw drums",
@@ -305,7 +402,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["a rent strike with a house band",
                      "the principal's office all-star team",
                      "cutting her hair in the bathroom mirror",
-                     "the neighbourhood vs the motorway plan"]),
+                     "the neighbourhood vs the motorway plan"],
+            moods: ["furious and funny", "loud and defiant", "joyful and chaotic", "proud and scrappy"]),
         SongStyle(
             name: "Reggae",
             captionTags: "reggae, offbeat guitar, deep bassline, relaxed female vocals",
@@ -313,7 +411,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["a fisherman who sings the tide in",
                      "the mango tree that feeds the whole street",
                      "rain coming as a blessing after drought",
-                     "an old radio that only plays good news"]),
+                     "an old radio that only plays good news"],
+            moods: ["sunny and unhurried", "wise and gentle", "playful and warm", "grateful and calm"]),
         SongStyle(
             name: "Metal",
             captionTags: "heavy metal, double-kick drums, shredding guitars, fierce female vocals",
@@ -321,7 +420,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["a forge that burns at the centre of the earth",
                      "the last dragon and the knight who sang to it",
                      "a city of iron waking up",
-                     "the storm that answers back"]),
+                     "the storm that answers back"],
+            moods: ["dark and relentless", "powerful and defiant", "ominous and epic", "triumphant and fierce"]),
         SongStyle(
             name: "Acoustic",
             captionTags: "intimate acoustic, one guitar, close-miked female vocals",
@@ -329,7 +429,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["the song she only sings to the house plants",
                      "an apology left on a kitchen table",
                      "winter light through a small window",
-                     "the walk home they took the long way"]),
+                     "the walk home they took the long way"],
+            moods: ["quiet and honest", "tender and close", "wistful and warm", "hopeful in a small way"]),
         SongStyle(
             name: "Synthwave",
             captionTags: "synthwave, retro arpeggios, gated drums, dreamy female vocals",
@@ -337,7 +438,8 @@ struct SongStyle: Sendable, Equatable, Identifiable {
             themes: ["a getaway driver who falls for the passenger",
                      "the arcade that appears once a year",
                      "a voicemail from 1986",
-                     "racing the grid of a sleeping city"]),
+                     "racing the grid of a sleeping city"],
+            moods: ["dreamy and yearning", "electric and romantic", "melancholic and neon", "free and nocturnal"]),
     ]
 }
 
@@ -365,15 +467,17 @@ extension GemmaPersona {
         if style.name == SongStyle.vikingMetal.name {
             return prompt(variation: variation)
         }
-        let mood = moods[abs(variation) % moods.count]
+        // Build 12 (P1): the mood comes from the STYLE's own set,
+        // not the global rotation.
+        let mood = style.moods[abs(variation) % style.moods.count]
         let theme = style.themes[abs(variation * 5 + 3) % style.themes.count]
         return """
             Write ONE brand-new \(style.name) song.
             Mood: \(mood).
             Theme: \(theme).
-            The song is performed at 60 seconds, so keep the lyrics tight: \
-            an intro line, two short verses and a big repeatable chorus, \
-            plus a short bridge if it fits.
+            The song is performed at 60 seconds, so the lyrics must be \
+            SHORT — about 14 sung lines in total. Every line gets sung, \
+            so make each one count; a longer lyric is rushed or cut off.
 
             Output EXACTLY this format and nothing else:
 
@@ -383,7 +487,7 @@ extension GemmaPersona {
             and a key like A minor>
             LYRICS:
             [Intro]
-            <one or two short lines>
+            <one short line>
             [Verse]
             <four short lines>
             [Chorus]
@@ -392,8 +496,6 @@ extension GemmaPersona {
             <four short lines>
             [Chorus]
             <the chorus again>
-            [Bridge]
-            <two short lines>
             [Outro]
             <one closing line>
             """

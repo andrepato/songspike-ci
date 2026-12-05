@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Build 9: the Gemma songwriting model — an OPTIONAL, separate
 /// download from the ACE-Step bundles, delivered to the same
@@ -188,6 +191,12 @@ private struct GemmaFileState: Codable, Sendable {
     /// landed-pending pattern. The next task chains FIRST; this
     /// file completes only when its deferred validation passes.
     var landedPendingValidation: Bool = false
+    /// Build 11 (P0.8 / review A9): consecutive integrity-check
+    /// failures for this file. Build 10 had NO counter here, so a
+    /// source serving hash-mismatching bytes re-downloaded the
+    /// 733 MB weights file forever. The ACE path caps at 2; Gemma
+    /// now does the same, with a plain terminal error.
+    var integrityFailures: Int = 0
 }
 
 extension GemmaFileState {
@@ -205,6 +214,8 @@ extension GemmaFileState {
         downloadSource = try container.decodeIfPresent(String.self, forKey: .downloadSource)
         landedPendingValidation = try container.decodeIfPresent(
             Bool.self, forKey: .landedPendingValidation) ?? false
+        integrityFailures = try container.decodeIfPresent(
+            Int.self, forKey: .integrityFailures) ?? 0
     }
 }
 
@@ -255,6 +266,10 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     // source + measured-speed display.
     private var runSource: DownloadSource?
     private var lastRace: SourceRaceResult?
+    /// Build 11 (P0.5 / review A4): the source of the LIVE task,
+    /// from its own request URL — the snapshot reports this while
+    /// a transfer is running, not the race state.
+    private var liveTaskSource: DownloadSource?
     // Build 10 (download detail): live-speed sampling + per-file
     // verification display, same pattern as ModelDownloader.
     // Guarded by `lock`.
@@ -533,9 +548,23 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             name: weights?.name ?? "model.safetensors",
             size: weights?.size ?? -1)
         Task {
+            #if canImport(UIKit)
+            // Build 11 (review A5): no racing inside a background
+            // wake (restore-driven starts) — the probes would fail
+            // or time out in the short-lived process and could
+            // shadow a measured winner. The persisted winner (or
+            // default) serves; the next foreground start races.
+            let appState = await UIApplication.shared.applicationState
+            if appState != .background {
+                let result = await SourceRacer.race(sample: sample)
+                self.storeRaceResult(result)
+                self.emitSnapshot()
+            }
+            #else
             let result = await SourceRacer.race(sample: sample)
             self.storeRaceResult(result)
             self.emitSnapshot()
+            #endif
             self.advance(session: session)
         }
     }
@@ -623,8 +652,9 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 self.running = true
                 self.currentTask = adopted
                 self.currentFileName = adopted.taskDescription
-                self.runSource = DownloadSource.source(
+                self.liveTaskSource = DownloadSource.source(
                     for: adopted.originalRequest?.url ?? adopted.currentRequest?.url)
+                self.runSource = self.liveTaskSource
                     ?? SourceRacer.activeSource()
                 self.lastProgressAt = Date()
                 self.lastObservedTaskBytes = adopted.countOfBytesReceived
@@ -752,6 +782,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.lock()
         currentTask = task
         currentFileName = file.name
+        liveTaskSource = source
         lastObservedTaskBytes = -1
         lastProgressAt = Date()
         if !transferMarked {
@@ -833,16 +864,22 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         validatingFraction = 0
         validatingStartedAt = nil
         validationsOutstanding = max(0, validationsOutstanding - 1)
+        var failures = 0
         if let index = state.files.firstIndex(where: { $0.name == fileName }) {
             if ok {
                 state.files[index].completed = true
                 state.files[index].hashVerified = true
                 state.files[index].landedPendingValidation = false
                 state.files[index].resumeData = nil
+                state.files[index].integrityFailures = 0
             } else {
                 state.files[index].bytesDownloaded = 0
                 state.files[index].resumeData = nil
                 state.files[index].landedPendingValidation = false
+                // Build 11 (P0.8): count the failure — the cap
+                // below is what stops the infinite loop.
+                state.files[index].integrityFailures += 1
+                failures = state.files[index].integrityFailures
                 try? FileManager.default.removeItem(at: url)
             }
             persistLocked()
@@ -857,6 +894,26 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             writeMarkerIfSettled()
         }
         emitSnapshot()
+        // Build 11 (P0.8 / review A9): the integrity cap, mirroring
+        // the ACE path's 2-strike discipline. A file that fails its
+        // check twice is NOT returned to the chain again — the run
+        // ends with a plain terminal error naming the likely cause
+        // (a source serving bytes that don't match the pinned
+        // hash), instead of re-downloading hundreds of MB forever.
+        if !ok && failures >= 2 {
+            // Stop any in-flight sibling task too — but only AFTER
+            // finishRun has marked the run stopped, so its error
+            // callback cannot fail the run a second time.
+            lock.lock()
+            let inFlight = currentTask
+            lock.unlock()
+            finishRun(success: false,
+                      message: "The copy of \(fileName) failed its integrity check twice and was discarded. "
+                        + "The download source may be serving a bad copy — tap Create a song to try again, "
+                        + "or switch the download source in the Model bundles section.")
+            inFlight?.cancel()
+            return
+        }
         if isRunning && !hasCurrentTask {
             // The chain is waiting on this settle (either to fetch
             // a failed file or to finish): advance decides which.
@@ -885,6 +942,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         running = false
         currentTask = nil
         currentFileName = nil
+        liveTaskSource = nil
         state.wasActive = false
         if transferMarked {
             transferMarked = false
@@ -1029,9 +1087,11 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 : fileState.bytesDownloaded
         }
         snapshot.bytesDownloaded = downloaded
-        // Build 10: effective source + measured speed for the UI.
-        let sourceDisplay = SourceRacer.displayState(
-            runSource: runSource, lastRace: lastRace)
+        // Build 11 (P0.5 / review A4): the reported source is the
+        // LIVE task's own host while a transfer runs (see the
+        // bundle downloader) — race state is only the fallback.
+        let sourceDisplay = SourceRacer.reportedSource(
+            liveTaskSource: liveTaskSource, lastRace: lastRace, runSource: runSource)
         snapshot.sourceLabel = sourceDisplay.source.label
         snapshot.sourceBytesPerSecond = sourceDisplay.bytesPerSecond
         // Build 10 (download detail): probe speeds for both
@@ -1174,11 +1234,19 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             // Build 10 (synthesis fix 3): landed, hash outstanding.
             state.files[index].landedPendingValidation = true
         }
-        currentTask = nil
-        currentFileName = nil
-        if transferMarked {
-            transferMarked = false
-            TransferActivity.end()
+        // Build 11 (review A17): only the CURRENT task's landing
+        // clears the run's tracking — Build 10 cleared it for any
+        // task, so a stray/duplicate landing could detach the
+        // transfer mark and file tracking from the task still
+        // actually downloading.
+        if currentTask === downloadTask {
+            currentTask = nil
+            currentFileName = nil
+            liveTaskSource = nil
+            if transferMarked {
+                transferMarked = false
+                TransferActivity.end()
+            }
         }
         persistLocked()
         lock.unlock()
@@ -1227,6 +1295,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         if isCurrent {
             currentTask = nil
             currentFileName = nil
+            liveTaskSource = nil
             if transferMarked {
                 transferMarked = false
                 TransferActivity.end()

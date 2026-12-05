@@ -496,6 +496,21 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// The most recent race run in this process, for the snapshot's
     /// source + measured-speed display.
     private var lastRace: SourceRaceResult?
+    // Build 11 state
+    /// The source of the run's LIVE task, read from the task's own
+    /// request URL — what the snapshot reports (P0.5 / review A4:
+    /// the race state can name a source the bytes never came from).
+    private var liveTaskSource: DownloadSource?
+    /// When the last transfer ended with hash validation still
+    /// outstanding — the watchdog's hash-drain grace window (P0.3 /
+    /// review A3) is measured from here.
+    private var validationDrainSince: Date?
+    /// Registry keys of tasks created in THIS process. Only these
+    /// may be recreated when the source changes: they have never
+    /// been resumed (or have finished), so cancelling one loses no
+    /// in-daemon progress; adopted tasks from an earlier process
+    /// keep the source they were created with (P0.5).
+    private var tasksCreatedThisProcess: Set<String> = []
     /// Build 10 (download detail): live-speed sampling for the
     /// snapshot — last (bytes, time) sample and the smoothed speed
     /// (bytes/second, -1 = warming up). Guarded by `lock`; updated
@@ -781,12 +796,28 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private func resolveRunSource() async {
         if let forced = SourceRacer.preference().forcedSource {
             setRunSource(forced)
+            recreatePendingTasksFromCurrentSource()
             emitSnapshot()
             return
         }
+        #if canImport(UIKit)
+        // Build 11 (review A5): never race inside a background
+        // wake — probes over a suspended/short-lived process fail
+        // or time out, and Build 10 let that all-failed result
+        // overwrite a measured winner. The persisted winner (or
+        // default) serves this wake; the next foreground run races
+        // again.
+        let appState = await UIApplication.shared.applicationState
+        if appState == .background { return }
+        #endif
         guard let sample = probeSample() else { return }
         let result = await SourceRacer.race(sample: sample)
         storeRaceResult(result)
+        // Build 11 (P0.5): tasks created before the race finished
+        // are bound to the pre-race source — recreate the pending
+        // ones from the measured winner so the race actually
+        // governs where the bytes come from.
+        recreatePendingTasksFromCurrentSource()
         emitSnapshot()
     }
 
@@ -832,6 +863,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             lock.lock()
             runSource = forced
             lock.unlock()
+            // Build 11 (P0.5): a pinned source applies to pending
+            // tasks too, not just to tasks created later.
+            recreatePendingTasksFromCurrentSource()
             emitSnapshot()
             return
         }
@@ -1033,6 +1067,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             let repo = BundleRepo(repoID: repoState.repoID, approxMegabytes: 0)
             let directory = ModelBundles.repoDirectory(repo)
             var repoInvalidated = false
+            // Build 11 (A14): a capped (twice-failed) file was
+            // invalidated without joining the auto-repair list —
+            // the repo marker is still stale and must go.
+            var repoMarkerStale = false
             for file in repoState.files where file.completed || file.landedPendingValidation {
                 let url = directory.appendingPathComponent(file.name)
                 var valid = true
@@ -1082,27 +1120,37 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 guard !valid else { continue }
 
                 if file.integrityFailures >= 2 {
-                    // Automatic repair already failed twice for this
-                    // file; leave the copy in place (generation's
-                    // pre-flight check will name it and offer the
-                    // manual Repair) rather than loop downloads. A
-                    // pending file is un-pended so its state is honest
-                    // (plain incomplete, awaiting the manual Repair).
+                    // Build 11 (review A14): a twice-failed file is
+                    // NEVER left "completed". Build 10 left the
+                    // state untouched for a completed file, the
+                    // .complete status outranked the failure
+                    // message, modelsReady stayed true, and the
+                    // corrupt copy reached the engine — the Build 4
+                    // failure mode. Now: the copy is DELETED (so no
+                    // size-only path — plan merge, disk adoption —
+                    // can resurrect it), the state is plainly
+                    // incomplete, the failure is named, and the
+                    // repo marker goes. The file is NOT returned as
+                    // auto-repairable: automatic repair has stopped
+                    // (no scan-triggered loop); the manual Repair —
+                    // which resets the failure count — or a fresh
+                    // user-started download is the way back.
+                    try? FileManager.default.removeItem(at: url)
                     lock.lock()
-                    if file.landedPendingValidation {
-                        updateFileLocked(tier: tier, repoID: repoState.repoID, fileName: file.name) { state in
-                            state.landedPendingValidation = false
-                            state.completed = false
-                            state.bytesDownloaded = 0
-                            state.resumeData = nil
-                        }
-                        persistLocked()
+                    updateFileLocked(tier: tier, repoID: repoState.repoID, fileName: file.name) { state in
+                        state.completed = false
+                        state.landedPendingValidation = false
+                        state.bytesDownloaded = 0
+                        state.resumeData = nil
+                        state.hashVerified = false
                     }
                     if lastFailureMessage == nil {
-                        lastFailureMessage = "A model file looks corrupted: \(file.name). "
-                            + "It could not be repaired automatically — use Repair to re-download it."
+                        lastFailureMessage = "A model file is corrupted: \(file.name). "
+                            + "Automatic repair has stopped — use Repair to re-download it."
                     }
+                    persistLocked()
                     lock.unlock()
+                    repoMarkerStale = true
                     continue
                 }
 
@@ -1124,7 +1172,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 repoInvalidated = true
                 invalidated.append(file.name)
             }
-            if repoInvalidated {
+            if repoInvalidated || repoMarkerStale {
                 deleteMarker(for: repo)
             } else {
                 // A pending file the scan just settled may have
@@ -1297,6 +1345,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 repairFileNames.append(fileName)
             }
         }
+        // Build 11 (P0.3): the drain ends when the last pending
+        // hash settles — close the watchdog's grace window.
+        if !hasPendingValidationLocked(tier: tier) {
+            validationDrainSince = nil
+        }
         persistLocked()
         let isRunning = running && currentTier == tier
         let hasCurrentTask = currentDownloadTask != nil
@@ -1331,6 +1384,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             }
             lock.unlock()
             emitSnapshot()
+            // Build 11 (review A15): end the run NOW, with the
+            // true reason. Build 10 left it "running" with no task
+            // and no way forward until the watchdog stopped it a
+            // minute later and mislabelled the corruption a
+            // "stall".
+            if isRunning && !hasCurrentTask {
+                finishRun(with: .failure(ModelDownloaderError.corruptFile(file: fileName)))
+            }
         }
     }
 
@@ -1466,6 +1527,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentDownloadTask = nil
         currentRepoID = nil
         currentFileName = nil
+        liveTaskSource = nil
+        validationDrainSince = nil
         hasBegunFile = false
         markTransferInactiveLocked()
         spaceBlock = (needed: neededBytes, available: availableBytes)
@@ -1608,6 +1671,32 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         guard idle > 60, hasBegunFile else {
             lock.unlock()
             return
+        }
+        // Build 11 (P0.3 / review A3): the post-download HASH
+        // DRAIN is progress, not a stall. Build 10 cleared the
+        // task when the last file landed but left the run
+        // "running" while deferred hashes drained on the serial
+        // hash queue — and nothing refreshed the idle clock, so
+        // 60 s after the last byte the watchdog failed a healthy
+        // run as "stalled" (and the failure raced the hashes'
+        // quiet completion). While validation is outstanding with
+        // no live task — and a hash is actively running, or the
+        // drain is still young — refresh the clock and stand down.
+        if currentDownloadTask == nil, let tier = currentTier {
+            let decision = WatchdogLogic.decision(
+                idleSeconds: idle,
+                hasBegunFile: hasBegunFile,
+                hasLiveTask: false,
+                pendingValidation: hasPendingValidationLocked(tier: tier),
+                hashRunning: validatingFileName != nil,
+                drainAgeSeconds: validationDrainSince.map {
+                    Date().timeIntervalSince($0)
+                })
+            if decision == .validationDrain {
+                lastProgressAt = Date()
+                lock.unlock()
+                return
+            }
         }
         if let task = currentDownloadTask {
             watchdogCancelPending = true
@@ -1861,8 +1950,42 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         task.taskDescription = Self.taskKey(repoID: repo.repoID, fileName: file.name)
         lock.lock()
         fileTasks[Self.taskKey(repoID: repo.repoID, fileName: file.name)] = task
+        // Build 11: remember this task was born in this process —
+        // the source-change recreation may only touch these.
+        tasksCreatedThisProcess.insert(Self.taskKey(repoID: repo.repoID, fileName: file.name))
         lock.unlock()
         return task
+    }
+
+    /// Build 11 (P0.5 / review A4): when the run's source changes
+    /// (race result or manual override), the not-yet-started tasks
+    /// created from the OLD source are cancelled and recreated from
+    /// the new one — Build 10 left them bound to their creation
+    /// source, so the "winner" often never served a single byte.
+    /// Only tasks created in this process and still suspended are
+    /// touched: the live task keeps its source (the snapshot
+    /// reports it honestly), and tasks adopted from an earlier
+    /// process keep theirs (their in-daemon progress is worth more
+    /// than source purity). Recreation goes through `makeTask`, so
+    /// resume-data source rules apply unchanged.
+    private func recreatePendingTasksFromCurrentSource() {
+        guard let session else { return }
+        lock.lock()
+        let stale: [(key: String, task: URLSessionDownloadTask)] = fileTasks
+            .filter { key, task in
+                tasksCreatedThisProcess.contains(key) && task.state == .suspended
+            }
+            .map { (key: $0.key, task: $0.value) }
+        for entry in stale {
+            fileTasks[entry.key] = nil
+        }
+        let tier = currentTier
+        lock.unlock()
+        guard !stale.isEmpty, let tier else { return }
+        for entry in stale {
+            entry.task.cancel()
+        }
+        createRemainingTasks(session: session, tier: tier)
     }
 
     /// Build 10 (synthesis fix 4): create tasks for ALL remaining
@@ -2020,6 +2143,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentFileName = file.name
         currentTaskIdentifier = task.taskIdentifier
         currentDownloadTask = task
+        // Build 11 (P0.5): the live task's own source, from its
+        // request URL — the snapshot reports THIS, not race state.
+        liveTaskSource = DownloadSource.source(
+            for: task.originalRequest?.url ?? task.currentRequest?.url)
         hasBegunFile = true
         lastProgressAt = Date()
         lastObservedTaskIdentifier = task.taskIdentifier
@@ -2042,6 +2169,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentDownloadTask = nil
         currentRepoID = nil
         currentFileName = nil
+        liveTaskSource = nil
+        // Build 11 (P0.3): if hashes are still outstanding, the
+        // run is entering its validation drain — the watchdog's
+        // grace window starts now.
+        if let tier = currentTier, hasPendingValidationLocked(tier: tier),
+           validationDrainSince == nil {
+            validationDrainSince = Date()
+        }
         markTransferInactiveLocked()
         lock.unlock()
         advanceToNextFile(session: session)
@@ -2055,6 +2190,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentDownloadTask = nil
         currentRepoID = nil
         currentFileName = nil
+        liveTaskSource = nil
+        validationDrainSince = nil
         hasBegunFile = false
         markTransferInactiveLocked()
         switch result {
@@ -2635,10 +2772,13 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         snapshot.bytesDownloaded = downloaded
         snapshot.filesTotal = filesTotal
         snapshot.filesCompleted = filesCompleted
-        // Build 10: the effective source + its measured speed for
-        // the UI (race winner / persisted winner / override).
-        let sourceDisplay = SourceRacer.displayState(
-            runSource: runSource, lastRace: lastRace)
+        // Build 11 (P0.5 / review A4): the reported source is the
+        // LIVE task's own host while a transfer is running — Build
+        // 10 reported the race state, which could name a winner
+        // that never served the bytes. Race state is only the
+        // fallback when nothing is in flight.
+        let sourceDisplay = SourceRacer.reportedSource(
+            liveTaskSource: liveTaskSource, lastRace: lastRace, runSource: runSource)
         snapshot.sourceLabel = sourceDisplay.source.label
         snapshot.sourceBytesPerSecond = sourceDisplay.bytesPerSecond
         // Build 10 (download detail): both sources' probe speeds,

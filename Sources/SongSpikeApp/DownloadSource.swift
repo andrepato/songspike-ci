@@ -223,7 +223,12 @@ enum SourceRacer {
             }
             return (forced, -1)
         }
-        if let lastRace {
+        // Build 11 (review A5): an UNMEASURED race (every probe
+        // failed, winner kept by default) must not shadow a real
+        // measurement from an earlier race — the Build 10 display
+        // could replace a measured mirror win with "huggingface.co,
+        // unmeasured" after one bad background-wake race.
+        if let lastRace, lastRace.bytesPerSecond > 0 {
             return (lastRace.source, lastRace.bytesPerSecond)
         }
         if let runSource {
@@ -235,7 +240,36 @@ enum SourceRacer {
         if let winner = persistedWinner() {
             return winner
         }
+        if let lastRace {
+            return (lastRace.source, lastRace.bytesPerSecond)
+        }
         return (.huggingFace, -1)
+    }
+
+    /// Build 11 (P0.5 / review A4): the source the UI may REPORT —
+    /// the source of the run's LIVE task when there is one. Build
+    /// 10 reported the race state, so the UI could name the mirror
+    /// while the bytes actually came from huggingface.co (tasks
+    /// created before the race finished keep their creation
+    /// source). A live task's own host is the truth; its speed is
+    /// shown only when a measurement exists FOR THAT source.
+    static func reportedSource(
+        liveTaskSource: DownloadSource?,
+        lastRace: SourceRaceResult?,
+        runSource: DownloadSource?
+    ) -> (source: DownloadSource, bytesPerSecond: Double) {
+        if let liveTaskSource {
+            if let lastRace, lastRace.source == liveTaskSource,
+               lastRace.bytesPerSecond > 0 {
+                return (liveTaskSource, lastRace.bytesPerSecond)
+            }
+            if let winner = persistedWinner(), winner.source == liveTaskSource,
+               winner.bytesPerSecond > 0 {
+                return (liveTaskSource, winner.bytesPerSecond)
+            }
+            return (liveTaskSource, -1)
+        }
+        return displayState(runSource: runSource, lastRace: lastRace)
     }
 
     // MARK: - Probing
@@ -292,13 +326,21 @@ enum SourceRacer {
             source: winner,
             bytesPerSecond: measured[winner] ?? -1,
             perSource: measured)
-        UserDefaults.standard.set(winner.rawValue, forKey: winnerKey)
-        UserDefaults.standard.set(result.bytesPerSecond, forKey: winnerSpeedKey)
-        // Build 10 (download detail): persist BOTH sources' measured
-        // probe speeds so the UI can show them side by side, not
-        // just the winner's.
-        for (source, speed) in measured where speed > 0 {
-            UserDefaults.standard.set(speed, forKey: probeSpeedKey(for: source))
+        // Build 11 (review A5): persist ONLY a measured outcome.
+        // Build 10 persisted even an all-failed race (winner =
+        // huggingface.co at −1 by default), so one bad race —
+        // e.g. probes attempted inside a short background wake —
+        // overwrote a real earlier measurement with an unmeasured
+        // default. An all-failed race now changes nothing on disk.
+        if result.bytesPerSecond > 0 {
+            UserDefaults.standard.set(winner.rawValue, forKey: winnerKey)
+            UserDefaults.standard.set(result.bytesPerSecond, forKey: winnerSpeedKey)
+            // Build 10 (download detail): persist BOTH sources'
+            // measured probe speeds so the UI can show them side
+            // by side, not just the winner's.
+            for (source, speed) in measured where speed > 0 {
+                UserDefaults.standard.set(speed, forKey: probeSpeedKey(for: source))
+            }
         }
         return result
     }

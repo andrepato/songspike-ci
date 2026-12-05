@@ -69,13 +69,35 @@ final class GenerationViewModel: ObservableObject {
     @Published private(set) var lastSongTitle: String?
     /// True while a Create-a-song chain (writing or performing) runs.
     @Published private(set) var isCreatingSong = false
-    /// A Create tap arrived before the writing model was downloaded:
-    /// when its download completes, the chain starts on its own.
-    private var awaitingGemmaDownload = false
+    /// Build 11 (P0.6 / review A13): a Create tap that is waiting
+    /// on downloads, as a PERSISTED intent — Build 10 kept this in
+    /// memory only, so a relaunch during the writing-model
+    /// download silently broke the "starts automatically" promise.
+    /// The intent survives in Documents (PendingCreateStore): when
+    /// the downloads complete, the chain resumes on its own; when
+    /// the app relaunches with everything already ready, the
+    /// Create section surfaces it as a one-tap Continue.
+    @Published private(set) var pendingCreateStyle: SongStyle?
     /// Build 10: the style the user picked in the Create sheet —
     /// the chain's one choice. Remembered across the writing-model
     /// download auto-continue.
     private var pendingStyle: SongStyle = .vikingMetal
+    /// Build 11 (P0.1): the Create section's own feedback line —
+    /// every createSong outcome that does not start the chain sets
+    /// this (never a silent return, never only an error at the
+    /// bottom of the Form). Cleared when a chain starts.
+    @Published private(set) var createFeedback: String?
+    /// Build 11 (P0.4 / review A6): the device capability verdict,
+    /// evaluated once at launch from the measured per-app memory
+    /// limit — BEFORE any download. An unsupported device is told
+    /// so up front; a smaller device gets the int4 tier picked
+    /// automatically.
+    @Published private(set) var capability: DeviceCapability = .capable(preferredTier: .int8)
+    /// True once init has finished restoring state. The download
+    /// snapshot handlers auto-continue a pending create intent
+    /// only after this point — at launch itself, a restored intent
+    /// surfaces as Continue instead of starting a song unasked.
+    private var launchRestoreDone = false
     /// Build 10 (generation engagement): the song being created
     /// right now — title + full lyrics are published the moment
     /// Gemma's writing lands, so the user reads the song while
@@ -92,10 +114,18 @@ final class GenerationViewModel: ObservableObject {
 
     /// Show the detailed download UI when a download is running, or
     /// when the selected tier has a partial download on disk.
+    /// Build 11 (review A11): an ACTIVE run shows its progress even
+    /// at fraction 1.0 — Build 10 hid it exactly then, so during
+    /// the final hash drain the models section fell back to the
+    /// "Download model bundles" button and read as if the download
+    /// had been lost. (A completed tier never reaches here:
+    /// modelsReady renders first.)
     var showDownloadProgress: Bool {
         let snapshot = downloadSnapshot
-        guard snapshot.filesTotal > 0, snapshot.overallFraction < 1 else { return false }
-        return snapshot.isActive || snapshot.tierRawValue == tier.rawValue
+        guard snapshot.filesTotal > 0 else { return false }
+        if snapshot.isActive { return true }
+        guard snapshot.overallFraction < 1 else { return false }
+        return snapshot.tierRawValue == tier.rawValue
     }
 
     // Results
@@ -138,14 +168,87 @@ final class GenerationViewModel: ObservableObject {
     /// the tier picker is disabled in this state too (fix 8).
     var isVerifying: Bool { downloadSnapshot.isValidating }
 
+    // MARK: - Build 11: capability + create intent
+
+    /// The capability refusal, in plain language — shown in the
+    /// Create section and the models section on a device that
+    /// cannot run generation, before a single byte downloads.
+    var capabilityMessage: String {
+        "This device doesn't have enough memory to make songs — "
+            + "SongSpike needs a device with more RAM (like the iPad Pro). "
+            + "Downloading the models (about 9 GB) wouldn't change that, "
+            + "so no download has been started."
+    }
+
+    /// Why Create cannot start right now (P0.1) — the Create
+    /// section renders this next to the button; the button itself
+    /// is never replaced or silently greyed.
+    var createBlock: CreateBlock {
+        CreateBlock.derive(
+            isCreating: isCreatingSong || isGenerating,
+            deviceSupported: capability.isSupported,
+            aceActive: downloadSnapshot.isActive,
+            aceValidating: downloadSnapshot.isValidating,
+            gemmaActive: gemmaSnapshot.isActive)
+    }
+
+    /// A restored/pending intent whose downloads are all ready:
+    /// the Create section offers "Make it now".
+    var pendingCreateReady: Bool {
+        pendingCreateStyle != nil
+            && modelsReady && gemmaReady
+            && !downloadSnapshot.isActive && !downloadSnapshot.isValidating
+            && !gemmaSnapshot.isActive
+            && !isGenerating && !isCreatingSong
+    }
+
+    private func setPendingCreate(style: SongStyle) {
+        pendingStyle = style
+        pendingCreateStyle = style
+        PendingCreateStore.save(
+            PendingCreateIntent(styleName: style.name, requestedAt: Date()),
+            documentsDirectory: documentsDirectory)
+    }
+
+    private func clearPendingCreate() {
+        pendingCreateStyle = nil
+        PendingCreateStore.clear(documentsDirectory: documentsDirectory)
+    }
+
+    /// The Create section's Cancel for a waiting intent.
+    func cancelPendingCreate() {
+        clearPendingCreate()
+        createFeedback = nil
+    }
+
+    /// The Create section's Continue for a restored intent whose
+    /// downloads are ready (P0.6): re-enters the normal flow.
+    func continuePendingCreate() {
+        guard let style = pendingCreateStyle else { return }
+        createSong(style: style)
+    }
+
     init() {
         UIDevice.current.isBatteryMonitoringEnabled = true
-        refreshModelsReady()
-        refreshCreatedSongs()
         sampleMemory()
         // Build 5 (fix 1): log the per-app memory limit at launch —
         // footprint + available IS the jetsam limit iOS enforces.
         let limitMB = liveMemoryMB + availableMemoryMB
+        // Build 11 (P0.4 / review A6): the capability gate runs
+        // HERE, from that measured limit, before anything can
+        // download. A device that can only hold the smaller
+        // planner gets int4 picked automatically (the tier's
+        // didSet does not fire during init, so the repair scan
+        // below already uses the picked tier); a device that
+        // cannot run generation at all is refused openly in the
+        // UI instead of after a ~9.4 GB download.
+        let evaluated = DeviceCapability.evaluate(perAppLimitMB: limitMB)
+        capability = evaluated
+        if let preferred = evaluated.preferredTier, preferred != tier {
+            tier = preferred
+        }
+        refreshModelsReady()
+        refreshCreatedSongs()
         print(String(format: "SongSpike launch: footprint %.0f MB, available %.0f MB, per-app limit ≈ %.0f MB",
                      liveMemoryMB, availableMemoryMB, limitMB))
         // Build 7: the same line persisted to Documents/launch.json —
@@ -154,7 +257,8 @@ final class GenerationViewModel: ObservableObject {
         // the central UNVERIFIED number of the Build 6 crash review.
         Self.writeLaunchBreadcrumb(
             documentsDirectory: documentsDirectory,
-            footprintMB: liveMemoryMB, availableMB: availableMemoryMB, limitMB: limitMB)
+            footprintMB: liveMemoryMB, availableMB: availableMemoryMB, limitMB: limitMB,
+            capability: "\(evaluated)")
         // Build 5 (fix 1): a leftover run-inprogress.json means the
         // previous process died mid-run (jetsam or trap — it never got
         // to delete the file). Convert it into a "killed" run row so
@@ -241,6 +345,17 @@ final class GenerationViewModel: ObservableObject {
         // a corrupt file (André's turbo model) is repaired here,
         // before it can poison a generation.
         downloader.repairScan(tier: tier)
+        // Build 11 (P0.6): restore a persisted create intent. The
+        // snapshot handlers will resume the chain when the
+        // downloads complete; if everything is already ready, the
+        // Create section surfaces it as Continue (no song starts
+        // unasked at launch — see launchRestoreDone).
+        if let intent = PendingCreateStore.load(documentsDirectory: documentsDirectory),
+           let style = SongStyle.all.first(where: { $0.name == intent.styleName }) {
+            pendingStyle = style
+            pendingCreateStyle = style
+        }
+        launchRestoreDone = true
     }
 
     private func wireDownloader() {
@@ -268,6 +383,17 @@ final class GenerationViewModel: ObservableObject {
                 }
                 if snapshot.status == .complete {
                     self.corruptFileName = nil
+                    // Build 11 (P0.6): a pending create intent
+                    // resumes the chain the moment the music
+                    // models land — the promise the Create tap
+                    // made, kept across relaunches. (Not during
+                    // launch restore itself: there the intent
+                    // surfaces as Continue instead.)
+                    if self.launchRestoreDone,
+                       let style = self.pendingCreateStyle,
+                       !self.isGenerating, !self.isCreatingSong {
+                        self.createSong(style: style)
+                    }
                 }
             }
         }
@@ -286,6 +412,10 @@ final class GenerationViewModel: ObservableObject {
     /// progress UI under the Create button; when a Create tap is
     /// waiting on this download, its completion starts the chain
     /// automatically and its failure surfaces the reason.
+    /// Build 11 (P0.6): the wait is the PERSISTED intent now, and
+    /// failures land in the Create section's own feedback line —
+    /// not the general error (which rendered where the user who
+    /// just tapped a style would never look).
     private func wireGemmaDownloader() {
         gemmaDownloader.onSnapshot = { [weak self] snapshot in
             Task { @MainActor in
@@ -295,17 +425,17 @@ final class GenerationViewModel: ObservableObject {
                     self.gemmaSnapshot = snapshot
                     self.gemmaReady = GemmaBundle.isDownloaded
                 }
-                guard self.awaitingGemmaDownload else { return }
+                guard self.launchRestoreDone,
+                      let style = self.pendingCreateStyle else { return }
                 switch snapshot.status {
                 case .complete:
-                    self.awaitingGemmaDownload = false
-                    self.createSong(style: self.pendingStyle)
+                    self.createSong(style: style)
                 case .failed(let message):
-                    self.awaitingGemmaDownload = false
-                    self.errorMessage = message
+                    self.clearPendingCreate()
+                    self.createFeedback = message
                 case .insufficientSpace(let needed, let available):
-                    self.awaitingGemmaDownload = false
-                    self.errorMessage = "Not enough free space for the writing model — "
+                    self.clearPendingCreate()
+                    self.createFeedback = "Not enough free space for the writing model — "
                         + "it needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) more, "
                         + "but only \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is free."
                 default:
@@ -341,6 +471,12 @@ final class GenerationViewModel: ObservableObject {
     }
 
     func downloadModels() {
+        // Build 11 (P0.4): the capability gate guards the manual
+        // Download tap too — no ~9 GB download into a dead end.
+        guard capability.isSupported else {
+            errorMessage = capabilityMessage
+            return
+        }
         errorMessage = nil
         downloader.start(tier: tier)
     }
@@ -496,15 +632,11 @@ final class GenerationViewModel: ObservableObject {
                             }
                             self.stageLabel = beat.stage
                             self.stageFraction = beat.fraction
-                            // Build 10: the create chain's island
-                            // popup follows the engine's stages too
-                            // (fraction only where the engine
-                            // honestly reports one).
-                            if self.isCreatingSong, let fraction = beat.fraction {
-                                DownloadVisibility.report(
-                                    owner: "create", fraction: fraction,
-                                    subtitle: beat.stage)
-                            }
+                            // Build 11 (P0.2): no island popup for
+                            // the create chain — foreground-only
+                            // contract (see runGemmaChain). The
+                            // in-app stage readouts above remain
+                            // the chain's detailed feedback.
                         }
                     }
                 )
@@ -517,6 +649,19 @@ final class GenerationViewModel: ObservableObject {
                 notes = cancellation.isBackgroundStopRequested
                     ? "Stopped cleanly: app entered background (screen lock / app switch) mid-generation."
                     : "Cancelled from the UI."
+                // Build 11 (P0.2): a background stop is explained
+                // where the user will see it — Build 10 recorded
+                // the reason only in the run row's notes and left
+                // the UI on a bare "Cancelled".
+                if cancellation.isBackgroundStopRequested {
+                    let stoppedMessage = "Stopped because you left the app. "
+                        + "Keep SongSpike open while a song is made — tap a style to start again."
+                    if self.isCreatingSong {
+                        self.createFeedback = stoppedMessage
+                    } else {
+                        self.errorMessage = stoppedMessage
+                    }
+                }
             } catch {
                 outcome = "failed"
                 notes = "\(error)"
@@ -532,6 +677,11 @@ final class GenerationViewModel: ObservableObject {
                     errorMessage = "A model file looks corrupted: \(corrupt). "
                         + "Tap Repair to re-download just that file."
                 }
+                // Build 11 (P0.1): a create chain's engine failure
+                // also lands in the Create section's feedback line.
+                if self.isCreatingSong {
+                    self.createFeedback = self.errorMessage
+                }
             }
 
             ticker?.cancel()
@@ -540,9 +690,6 @@ final class GenerationViewModel: ObservableObject {
             // in-progress snapshot and restore the idle timer.
             inProgress.finish()
             self.endBackgroundDrain()
-            // Build 10: end the create chain's island popup (no-op
-            // for the manual path, which never began one).
-            DownloadVisibility.end(owner: "create", success: outcome == "completed")
             UIApplication.shared.isIdleTimerDisabled = false
             // Build 7: every run row names the effective per-app
             // limit measured at its start and the pinned engine
@@ -613,9 +760,30 @@ final class GenerationViewModel: ObservableObject {
     /// rotates mood/theme inside the style.
     func createSong(style: SongStyle) {
         pendingStyle = style
-        guard !isGenerating, !isCreatingSong else { return }
-        guard !downloadSnapshot.isActive, !downloadSnapshot.isValidating else {
-            errorMessage = "Wait for the model download / verification to finish first."
+        // Build 11 (P0.1): EVERY outcome of a Create tap is visible
+        // in the Create section. Build 10's first guard returned
+        // silently and the rest wrote to an error section at the
+        // bottom of the Form — a working picker felt broken. The
+        // messages below are the whole contract: what is
+        // happening, and what happens next.
+        guard !isGenerating, !isCreatingSong else {
+            createFeedback = "A song is already being made — it finishes here first."
+            return
+        }
+        // Build 11 (P0.4): the capability gate comes before any
+        // download is started or awaited.
+        guard capability.isSupported else {
+            createFeedback = capabilityMessage
+            return
+        }
+        if downloadSnapshot.isActive || downloadSnapshot.isValidating {
+            // The music models are on their way: keep the promise
+            // (persisted intent) and say so — the ACE snapshot
+            // handler resumes the chain when they land.
+            setPendingCreate(style: style)
+            createFeedback = downloadSnapshot.isValidating && !downloadSnapshot.isActive
+                ? "The music models are being verified — your \(style.name) song starts automatically when they're ready."
+                : "The music models are still downloading — your \(style.name) song starts automatically when they're ready."
             return
         }
         // Build 10 (synthesis fix F19): while the writing model is
@@ -623,25 +791,30 @@ final class GenerationViewModel: ObservableObject {
         // don't restart its download) — the chain continues on its
         // own when the download completes if a tap is waiting.
         if gemmaSnapshot.isActive {
-            if !GemmaBundle.isDownloaded {
-                awaitingGemmaDownload = true
-                errorMessage = nil
+            if GemmaBundle.isDownloaded {
+                createFeedback = "The writing model is being verified — one moment."
             } else {
-                errorMessage = "The writing model is being verified — one moment."
+                setPendingCreate(style: style)
+                createFeedback = "The writing model is still downloading — "
+                    + "your \(style.name) song starts automatically when it lands."
             }
             return
         }
         guard modelsReady else {
             // The music models come first; their download has its
-            // own progress UI in the bundles section.
+            // own progress UI in the bundles section. Build 11: the
+            // intent is persisted, so the song starts on its own
+            // when they land (Build 10 asked for a second tap).
+            setPendingCreate(style: style)
             downloadModels()
-            errorMessage = "Downloading the music models first — tap Create a song again when they're ready."
+            createFeedback = "Downloading the music models first — "
+                + "your \(style.name) song starts automatically when they're ready."
             return
         }
         if let corrupt = Self.firstCorruptSafetensors(tier: tier) {
             corruptFileName = corrupt
-            errorMessage = "A model file looks corrupted: \(corrupt). "
-                + "Tap Repair to re-download just that file."
+            createFeedback = "A model file looks corrupted: \(corrupt). "
+                + "Tap Repair in the Model bundles section to re-download just that file."
             return
         }
         guard GemmaBundle.isDownloaded else {
@@ -649,11 +822,13 @@ final class GenerationViewModel: ObservableObject {
             // download (visible progress under the button); the
             // snapshot handler continues the chain automatically
             // when the download lands and verifies.
-            awaitingGemmaDownload = true
-            errorMessage = nil
+            setPendingCreate(style: style)
+            createFeedback = nil
             gemmaDownloader.start()
             return
         }
+        clearPendingCreate()
+        createFeedback = nil
         runGemmaChain(style: style)
     }
 
@@ -666,16 +841,23 @@ final class GenerationViewModel: ObservableObject {
         let limitAtStartMB = beginRunSetup(stage: "Writing song…", started: started)
         let documents = documentsDirectory
         let cancellation = self.cancellation
-        // Build 10: the island popup covers the whole create chain
-        // (André's rule: every long process). It starts as
-        // "Creating a song" and retitles to the song's title the
-        // moment the writing lands. Expiry only detaches the
-        // system task — the chain itself stays governed by the
-        // engine's existing lifecycle (the Build 7 background
-        // drain stops generation cleanly at a checkpoint).
-        DownloadVisibility.begin(
-            owner: "create", title: "Creating a song",
-            subtitle: "Writing the song…")
+        // Build 11 (P0.2 — the background-generation contract,
+        // decided per the general review's recommendation):
+        // song creation is FOREGROUND-ONLY, honestly. Build 10
+        // submitted a BGContinued island task for the chain — a
+        // pill whose whole purpose is to be watched from elsewhere
+        // — while leaving the app cancelled the song at the next
+        // checkpoint: the popup invited exactly the action that
+        // killed the work (and review A1 showed the pill was
+        // completed on delivery in the common path anyway). Now:
+        // no create pill; the Create section states the contract
+        // ("songs are made with the app open"); leaving mid-chain
+        // still stops cleanly at a checkpoint (the Build 7 drain),
+        // and the stop is EXPLAINED in the Create section, never a
+        // bare "Cancelled". Downloads keep their pill — transfers
+        // genuinely continue in the background. Real background
+        // generation (GPU continued task) is a separate future
+        // spike, not this build.
         Task {
             do {
                 let written = try await songwriter.writeSong(
@@ -690,12 +872,10 @@ final class GenerationViewModel: ObservableObject {
                 // Gemma has fully unloaded inside writeSong — hand
                 // its caption + lyrics to the ordinary engine phase.
                 // Build 10 (engagement): publish title + lyrics NOW
-                // so the user reads the song while it is performed,
-                // and retitle the island popup with the song title.
+                // so the user reads the song while it is performed.
                 self.lastSongTitle = written.title
                 self.creatingTitle = written.title
                 self.creatingLyrics = written.lyrics
-                DownloadVisibility.updateTitle("Creating \u{201C}\(written.title)\u{201D}")
                 self.runEnginePhase(
                     caption: written.caption,
                     lyrics: written.lyrics,
@@ -703,7 +883,19 @@ final class GenerationViewModel: ObservableObject {
                     started: started,
                     limitAtStartMB: limitAtStartMB)
             } catch is CancellationError {
-                finishFailedChain(message: nil, started: started)
+                // Build 11 (P0.2): a background stop during writing
+                // is EXPLAINED, not a bare "Cancelled" — the user
+                // left, the contract says the song stops, and the
+                // Create section says exactly that. A UI cancel
+                // (message nil) stays the plain "Cancelled" stage.
+                if cancellation.isBackgroundStopRequested {
+                    finishFailedChain(
+                        message: "Stopped because SongSpike left the foreground. "
+                            + "Songs are made with the app open — tap a style to start again.",
+                        started: started)
+                } else {
+                    finishFailedChain(message: nil, started: started)
+                }
             } catch let error as GemmaWriterError {
                 finishFailedChain(message: error.userMessage, started: started)
             } catch {
@@ -720,14 +912,16 @@ final class GenerationViewModel: ObservableObject {
         sampleMemory()
         inProgress.finish()
         endBackgroundDrain()
-        // Build 10: the create chain's island popup ends with it
-        // (no-op when no task was ever delivered).
-        DownloadVisibility.end(owner: "create", success: false)
         UIApplication.shared.isIdleTimerDisabled = false
         elapsedSeconds = Date().timeIntervalSince(started)
         stageLabel = message == nil ? "Cancelled" : "Failed"
         if let message {
-            errorMessage = message
+            // Build 11 (P0.1): writing-step failures surface in
+            // the Create section's own feedback line — Build 10
+            // sent them to the general error at the bottom of the
+            // Form, where the user who just tapped a style would
+            // never see them.
+            createFeedback = message
         }
         isGenerating = false
         isCreatingSong = false
@@ -812,7 +1006,8 @@ final class GenerationViewModel: ObservableObject {
     /// per-app limit, device, OS, build, pinned mlx-swift version).
     /// Overwritten at every launch; readable in the Files app.
     private static func writeLaunchBreadcrumb(
-        documentsDirectory: URL, footprintMB: Double, availableMB: Double, limitMB: Double
+        documentsDirectory: URL, footprintMB: Double, availableMB: Double, limitMB: Double,
+        capability: String
     ) {
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let fields: [String: Any] = [
@@ -823,6 +1018,11 @@ final class GenerationViewModel: ObservableObject {
             "footprintMB": footprintMB,
             "availableMB": availableMB,
             "perAppLimitMB": limitMB,
+            // Build 11: the capability gate's verdict for this
+            // device, so a wrong threshold is correctable from
+            // device evidence (the limit it was derived from is
+            // right above it).
+            "capability": capability,
             "mlxSwiftVersion": EngineVersions.mlxSwift,
         ]
         guard let data = try? JSONSerialization.data(

@@ -123,9 +123,12 @@ enum DownloadVisibility {
     // three on the first BG build; the lock discipline was already
     // in place.)
     private nonisolated(unsafe) static var box: DownloadTaskBox?
-    /// Which downloaders currently own the visible task
-    /// ("bundles" / "gemma"). The system task completes when the
-    /// last owner ends.
+    /// Which processes currently own the visible task
+    /// ("bundles" / "gemma" — downloads only: Build 11's
+    /// foreground-only contract for song creation means the create
+    /// chain deliberately does NOT own the pill; a pill invites
+    /// leaving the app, and leaving stops the song). The system
+    /// task completes when the last owner ends.
     private nonisolated(unsafe) static var owners: Set<String> = []
     private nonisolated(unsafe) static var title = "SongSpike models"
 
@@ -172,10 +175,21 @@ enum DownloadVisibility {
             // restore runs in the same launch). If nothing is
             // downloading, there is nothing to show: complete it.
             DispatchQueue.main.async {
-                let anyActive = ModelDownloader.shared.isRunActive()
+                // Build 11 (review A1): the activity check must
+                // consider EVERY owner, not just the downloaders.
+                // Build 10 checked only the two downloaders, so a
+                // task owned by a non-download process was completed
+                // by its own delivery handler the moment it arrived
+                // — the create chain's pill never survived in the
+                // common path. (Build 11's foreground-only contract
+                // means "create" no longer submits at all; the
+                // owner check stays as the defence for any owner.)
+                let anyOwner = lock.withLock { !owners.isEmpty }
+                let anyActive = anyOwner
+                    || ModelDownloader.shared.isRunActive()
                     || GemmaDownloader.shared.isRunActive()
                 if !anyActive {
-                    log("delivered task found no active download — completing")
+                    log("delivered task found no active work — completing")
                     delivered.complete(success: true)
                     lock.withLock {
                         if box === delivered { box = nil }
@@ -256,15 +270,19 @@ enum DownloadVisibility {
     /// request so a finished download never launches the app later
     /// just to show a pill for nothing.
     static func end(owner: String, success: Bool) {
-        let finished: DownloadTaskBox? = lock.withLock {
+        // Build 11 (review A17): the emptiness decision is made
+        // INSIDE the lock and carried out as a value — Build 10
+        // re-read the owners set outside its lock after the locked
+        // closure, exactly what this type's own comment forbids.
+        let outcome: (becameEmpty: Bool, finished: DownloadTaskBox?) = lock.withLock {
             owners.remove(owner)
-            guard owners.isEmpty else { return nil }
+            guard owners.isEmpty else { return (false, nil) }
             let current = box
             box = nil
-            return current
+            return (true, current)
         }
-        guard owners.isEmpty else { return }
-        finished?.complete(success: success)
+        guard outcome.becameEmpty else { return }
+        outcome.finished?.complete(success: success)
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: taskID)
     }
 

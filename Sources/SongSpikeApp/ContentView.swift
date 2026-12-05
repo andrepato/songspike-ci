@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// The spike's one screen. Sections, top to bottom: model bundles
 /// (with the detailed download view), Create (one button + style
@@ -18,6 +19,18 @@ struct ContentView: View {
             Form {
                 modelsSection
                 createSection
+                if let errorMessage = viewModel.errorMessage {
+                    // Build 11 (P0.1): the general error renders
+                    // DIRECTLY UNDER the Create section — Build 10
+                    // put it at the very bottom of the Form, below
+                    // My Songs, where the user who just tapped a
+                    // style would never see it.
+                    Section {
+                        Text(errorMessage)
+                            .foregroundStyle(.red)
+                            .font(.footnote)
+                    }
+                }
                 if let killedRunNotes = viewModel.killedRunNotes {
                     // Build 7: the previous run died mid-generation —
                     // its killed row (stage reached, footprint vs
@@ -45,18 +58,29 @@ struct ContentView: View {
                     nowCreatingSection(title: title)
                 }
                 runSection
+                if viewModel.lastOutputURL == nil,
+                   let row = viewModel.lastMeasurementRow {
+                    // Build 11 (P0.7 / review A10): a failed,
+                    // cancelled or killed run's evidence is
+                    // VISIBLE. Build 10 rendered the measurement row
+                    // only inside the result section (which needs an
+                    // output), so exactly the runs that failed left
+                    // no trace in the UI — the row was written to
+                    // disk and unreachable short of the Files app.
+                    Section("Last run") {
+                        Text(row)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                        Button("Copy measurement row") {
+                            UIPasteboard.general.string = row
+                        }
+                    }
+                }
                 if viewModel.lastOutputURL != nil {
                     resultSection
                 }
                 if !viewModel.createdSongs.isEmpty {
                     mySongsSection
-                }
-                if let errorMessage = viewModel.errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .foregroundStyle(.red)
-                            .font(.footnote)
-                    }
                 }
             }
             .navigationTitle("Song Spike")
@@ -92,6 +116,13 @@ struct ContentView: View {
                 Label("Bundles ready (\(viewModel.tier.rawValue) tier)", systemImage: "checkmark.circle")
             } else if viewModel.showDownloadProgress {
                 downloadProgress
+            } else if !viewModel.capability.isSupported {
+                // Build 11 (P0.4): on a device that cannot run
+                // generation there is no Download button to tap
+                // into a dead end — the refusal stands here instead.
+                Text(viewModel.capabilityMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             } else {
                 Button("Download model bundles (≈ 8 GB)") {
                     viewModel.downloadModels()
@@ -321,6 +352,65 @@ struct ContentView: View {
     /// chain then starts on its own when the model lands.
     private var createSection: some View {
         Section("Create") {
+            // Build 11 (P0.1): the button is ALWAYS here. Build 10
+            // replaced it with the Gemma progress block while the
+            // writing model downloaded, and disabled it (grey, no
+            // explanation) while the music models downloaded or
+            // verified — in exactly the states a returning user is
+            // in, there was no picker to tap, which is what
+            // "genre picker doesn't work" looked like from the
+            // user's side. Now the button stays, the block reason
+            // is written under it in plain language, and every
+            // tap's outcome lands in this section.
+            Button("Create a song") {
+                showingStylePicker = true
+            }
+            .disabled(viewModel.isCreatingSong || viewModel.isGenerating
+                || !viewModel.capability.isSupported)
+            // Build 11 (P0.2): the background-generation contract,
+            // stated at the point of creation — songs are made
+            // with the app open; leaving stops the song (and the
+            // stop is explained, below and at the time).
+            Text("Songs are made with SongSpike open — leaving the app stops the song. "
+                + "Downloads, by contrast, continue in the background.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if !viewModel.capability.isSupported {
+                Text(viewModel.capabilityMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            } else if viewModel.capability.preferredTier == .int4 {
+                Text("This device uses the smaller int4 planner — picked automatically for its memory size.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let blockNote = createBlockNote {
+                Text(blockNote)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let feedback = viewModel.createFeedback {
+                Text(feedback)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+            if let pending = viewModel.pendingCreateStyle {
+                HStack {
+                    Text("Next: a \(pending.name) song — it starts automatically when the downloads finish.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel") {
+                        viewModel.cancelPendingCreate()
+                    }
+                    .font(.footnote)
+                }
+                if viewModel.pendingCreateReady {
+                    Button("Make it now") {
+                        viewModel.continuePendingCreate()
+                    }
+                }
+            }
             if viewModel.gemmaSnapshot.isActive {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(viewModel.gemmaSnapshot.status == .validating
@@ -367,21 +457,32 @@ struct ContentView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-            } else {
-                // Build 10: the button asks ONE question — the
-                // style — in a sheet; one tap on a style runs the
-                // whole chain.
-                Button("Create a song") {
-                    showingStylePicker = true
-                }
-                .disabled(viewModel.isGenerating || viewModel.isVerifying || viewModel.isDownloading)
-                if !viewModel.gemmaReady {
-                    Text("First tap downloads the writing model (≈ 0.8 GB), "
-                        + "then creates the song. Later taps just create.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+            } else if !viewModel.gemmaReady && viewModel.pendingCreateStyle == nil {
+                Text("First tap downloads the writing model (≈ 0.8 GB), "
+                    + "then creates the song. Later taps just create.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    /// Build 11 (P0.1): the Create block reason, in plain language,
+    /// rendered under the button. Nil when creation can start (or
+    /// when a more specific line — capability, feedback, pending —
+    /// already covers the state).
+    private var createBlockNote: String? {
+        switch viewModel.createBlock {
+        case .none, .alreadyCreating, .deviceUnsupported:
+            return nil
+        case .musicModelsBusy:
+            return viewModel.downloadSnapshot.isValidating && !viewModel.downloadSnapshot.isActive
+                ? "The music models are being verified — creating opens when that finishes. "
+                    + "Tap Create a song now and it will start on its own."
+                : "The music models are still downloading — creating opens when they land. "
+                    + "Tap Create a song now and it will start on its own."
+        case .writingModelBusy:
+            return "The writing model is still downloading — creating opens when it lands. "
+                + "Tap Create a song now and it will start on its own."
         }
     }
 

@@ -16,11 +16,24 @@ struct SongsView: View {
         NavigationStack {
             Group {
                 if viewModel.createdSongs.isEmpty {
-                    ContentUnavailableView("No songs yet",
-                                           systemImage: "music.note.list",
-                                           description: Text("Songs you create appear here — tap Create a song in the Create tab to make the first one."))
+                    Form {
+                        Section {
+                            // Build 14: run / parked-intent
+                            // status is visible on this tab too
+                            // (crash review #1).
+                            RunStatusBanner()
+                        }
+                        Section {
+                            ContentUnavailableView("No songs yet",
+                                                   systemImage: "music.note.list",
+                                                   description: Text("Songs you create appear here — tap Create a song in the Create tab to make the first one."))
+                        }
+                    }
                 } else {
                     Form {
+                        Section {
+                            RunStatusBanner()
+                        }
                         Section {
                             ForEach(viewModel.createdSongs) { song in
                                 HStack {

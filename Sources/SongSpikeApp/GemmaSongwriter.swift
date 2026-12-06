@@ -2,6 +2,7 @@ import Foundation
 
 #if canImport(MLXLLM)
 import ACEStepCore
+import MLX
 import MLXHuggingFace
 import MLXLLM
 import MLXLMCommon
@@ -102,6 +103,48 @@ enum GemmaWritingLog {
     }
 }
 
+/// Build 14 (crash review #3): the writing phase's
+/// first-MLX-error recorder — the same contract as the ACE
+/// pipeline's MLXErrorRecorder (vendored ACEStepCore, internal
+/// there, so it cannot be shared): the first MLX message of a
+/// writing run is written synchronously to
+/// `Documents/mlx-last-error.txt` the moment the scoped error
+/// handler fires — before any checkpoint gets a chance to abort
+/// the run — so a swallowed-error trap can no longer take its
+/// cause with it. `beginRun` clears the file and the flag so a
+/// stale message from an earlier run is never mistaken for this
+/// run's cause. (The ACE phase's own recorder does the same at
+/// its start; the two phases never overlap, so the shared file
+/// always names the most recent phase's first error.)
+private enum GemmaErrorRecorder {
+    static let fileName = "mlx-last-error.txt"
+
+    private static let lock = NSLock()
+    private static var recorded = false
+
+    static func beginRun(documentsDirectory: URL) {
+        lock.lock()
+        recorded = false
+        lock.unlock()
+        try? FileManager.default.removeItem(
+            at: documentsDirectory.appendingPathComponent(fileName))
+    }
+
+    static func record(_ message: String, documentsDirectory: URL) {
+        lock.lock()
+        if recorded {
+            lock.unlock()
+            return
+        }
+        recorded = true
+        lock.unlock()
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        try? "\(stamp) \(message)\n".write(
+            to: documentsDirectory.appendingPathComponent(fileName),
+            atomically: true, encoding: .utf8)
+    }
+}
+
 /// Build 9: the on-device Gemma songwriting engine.
 ///
 /// Lifecycle is the hard rule of this feature: the model loads ONLY
@@ -175,6 +218,7 @@ final class GemmaSongwriter: @unchecked Sendable {
                 prompt: prompt,
                 instructions: GemmaPersona.instructions(for: style),
                 temperature: temperature,
+                documentsDirectory: documentsDirectory,
                 cancellation: cancellation,
                 stage: stage,
                 samplePeak: samplePeak)
@@ -204,70 +248,137 @@ final class GemmaSongwriter: @unchecked Sendable {
     // MARK: - Engine
 
     #if canImport(MLXLLM)
-    /// Load → generate → parse (one repair retry) → ALWAYS unload.
+    /// Build 14 (crash review #3): the writing phase gets the
+    /// SAME MLX error protection the ACE pipeline wraps its run
+    /// in (ACEStepPipeline.generate) — Builds ≤ 13 called the
+    /// LLM factory and the chat session bare, so an MLX/Metal
+    /// error here (the review's candidate: a GPU submission
+    /// refused because the app was backgrounded) reached MLX's
+    /// default handler, whose documented behaviour is a
+    /// fatalError trap. Now:
+    ///   - a scoped `withErrorHandler` records the FIRST MLX
+    ///     message synchronously to Documents/mlx-last-error.txt
+    ///     the moment it fires (GemmaErrorRecorder — the same
+    ///     contract as the pipeline's own MLXErrorRecorder,
+    ///     which is internal to ACEStepCore and cannot be
+    ///     shared), so even a later trap cannot take its cause
+    ///     with it;
+    ///   - `withError` converts MLX errors raised on this task
+    ///     into a thrown Swift error (MLXError.caught), which
+    ///     writeSong records in gemma-writing-log.jsonl and the
+    ///     view model surfaces as the plain writing failure;
+    ///   - the ErrorBox is checked at the load boundary and on
+    ///     every streamed chunk (generateProtected), mirroring
+    ///     the pipeline's threaded box.check() at its
+    ///     checkpoints, so the first error aborts the writing
+    ///     promptly instead of generating on failed arrays.
+    /// The wrap covers the whole phase: model load, prompt
+    /// processing (the first streamed chunks) and token
+    /// generation, including the repair retry.
     private static func generate(
         prompt: String,
         instructions: String,
         temperature: Float,
+        documentsDirectory: URL,
         cancellation: CancellationFlag,
         stage: @escaping @Sendable (String) -> Void,
         samplePeak: @escaping @Sendable () -> Void
     ) async throws -> WrittenSong {
         stage("Writing song…")
+        GemmaErrorRecorder.beginRun(documentsDirectory: documentsDirectory)
+        do {
+            let song = try await withErrorHandler({ message in
+                GemmaErrorRecorder.record(message, documentsDirectory: documentsDirectory)
+            }, {
+                try await withError { box in
+                    try await generateProtected(
+                        prompt: prompt,
+                        instructions: instructions,
+                        temperature: temperature,
+                        cancellation: cancellation,
+                        errorBox: box,
+                        samplePeak: samplePeak)
+                }
+            })
+            ACEStepMemory.clearCache()
+            return song
+        } catch {
+            // The container is already out of scope on every path
+            // out of generateProtected; freed buffers still
+            // sitting in the MLX cache go back to the OS.
+            ACEStepMemory.clearCache()
+            throw error
+        }
+    }
+
+    /// Load → generate → parse (one repair retry) → ALWAYS unload.
+    /// Runs entirely inside generate's MLX error scope; the
+    /// ErrorBox is checked after the load and on every streamed
+    /// chunk, so a recorded MLX error aborts the attempt at the
+    /// next chunk instead of surfacing as a trap.
+    private static func generateProtected(
+        prompt: String,
+        instructions: String,
+        temperature: Float,
+        cancellation: CancellationFlag,
+        errorBox: ErrorBox,
+        samplePeak: @escaping @Sendable () -> Void
+    ) async throws -> WrittenSong {
         // The container lives only inside withLoadedModel's scope.
         // When it returns, the last strong reference is gone, the
         // weights are freed, and only then is the MLX cache cleared
         // (through the ACEStepCore helper, the same call the
         // ACE-Step adapter uses) — Gemma is fully out of memory
         // before ACE-Step ever loads.
-        let song: WrittenSong
-        do {
-            song = try await withLoadedModel { container in
-                samplePeak()
-                let parameters = GenerateParameters(
-                    maxTokens: 900, temperature: temperature, topP: 0.95,
-                    seed: UInt64.random(in: .min ... .max))
+        return try await withLoadedModel { container in
+            // Load boundary: an MLX error raised while loading
+            // (weights / tokenizer) is already in the box — fail
+            // here, before any prompt processing on failed state.
+            try errorBox.check()
+            samplePeak()
+            let parameters = GenerateParameters(
+                maxTokens: 900, temperature: temperature, topP: 0.95,
+                seed: UInt64.random(in: .min ... .max))
 
-                func attempt(_ userPrompt: String) async throws -> String {
-                    let session = ChatSession(
-                        container,
-                        instructions: instructions,
-                        generateParameters: parameters)
-                    var text = ""
-                    var chunks = 0
-                    for try await chunk in session.streamResponse(to: userPrompt) {
-                        if cancellation.isCancelled {
-                            throw CancellationError()
-                        }
-                        text += chunk
-                        chunks += 1
-                        if chunks % 20 == 0 { samplePeak() }
+            func attempt(_ userPrompt: String) async throws -> String {
+                let session = ChatSession(
+                    container,
+                    instructions: instructions,
+                    generateParameters: parameters)
+                var text = ""
+                var chunks = 0
+                for try await chunk in session.streamResponse(to: userPrompt) {
+                    if cancellation.isCancelled {
+                        throw CancellationError()
                     }
-                    return text
+                    // Prompt processing and token generation both
+                    // surface through this stream; the box check
+                    // per chunk is the writing phase's checkpoint
+                    // (the ACE pipeline checks at every planner
+                    // token / DiT step the same way).
+                    try errorBox.check()
+                    text += chunk
+                    chunks += 1
+                    if chunks % 20 == 0 { samplePeak() }
                 }
-
-                let first = try await attempt(prompt)
-                samplePeak()
-                if let song = SongParser.parse(first) {
-                    return song
-                }
-                // One repair retry with the format enforced, then
-                // give up plainly — garbage never reaches ACE-Step.
-                let second = try await attempt(prompt + "\n\n" + GemmaPersona.repairPrompt)
-                samplePeak()
-                if let song = SongParser.parse(second) {
-                    return song
-                }
-                throw GemmaWriterError.unparseableOutput
+                try errorBox.check()
+                return text
             }
-        } catch {
-            // The container is already out of scope; freed buffers
-            // still sitting in the MLX cache go back to the OS.
-            ACEStepMemory.clearCache()
-            throw error
+
+            let first = try await attempt(prompt)
+            samplePeak()
+            if let song = SongParser.parse(first) {
+                return song
+            }
+            // One repair retry with the format enforced, then
+            // give up plainly — garbage never reaches ACE-Step.
+            let second = try await attempt(prompt + "\n\n" + GemmaPersona.repairPrompt)
+            samplePeak()
+            if let song = SongParser.parse(second) {
+                return song
+            }
+            throw GemmaWriterError.unparseableOutput
         }
-        ACEStepMemory.clearCache()
-        return song
     }
 
     /// Loads the model, runs `body` with it, and returns body's
@@ -297,6 +408,7 @@ final class GemmaSongwriter: @unchecked Sendable {
         prompt: String,
         instructions: String,
         temperature: Float,
+        documentsDirectory: URL,
         cancellation: CancellationFlag,
         stage: @escaping @Sendable (String) -> Void,
         samplePeak: @escaping @Sendable () -> Void

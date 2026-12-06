@@ -16,6 +16,13 @@ struct ModelsView: View {
                 Section {
                     WarningsBanner()
                 }
+                Section {
+                    // Build 14: an in-progress run / parked
+                    // intent is visible HERE too — this tab no
+                    // longer shows a bare "Bundles ready" while
+                    // a song is being made (crash review #1).
+                    RunStatusBanner()
+                }
                 if viewModel.needsSetupIntro {
                     setupIntroSection
                 }

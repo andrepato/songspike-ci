@@ -110,6 +110,73 @@ struct ElapsedLabel: View {
     }
 }
 
+/// Build 14 (crash review #1): the run / parked-intent status
+/// banner shown on the Models and Songs tabs. Build 13 opened
+/// on Models, which contained no reference to run state at all —
+/// it could show "Bundles ready" while an (unasked) song run was
+/// in progress, with the only Cancel on the Create tab. Now no
+/// tab is blind: a run in progress shows its stage plus a Cancel
+/// here, and a parked create intent shows its named wait plus
+/// "Make it now" (when its downloads are ready) and Cancel. The
+/// Create tab keeps the full state; this is the compact form,
+/// in the WarningsBanner card idiom.
+struct RunStatusBanner: View {
+    @EnvironmentObject private var viewModel: GenerationViewModel
+
+    var body: some View {
+        Group {
+            if viewModel.isCreatingSong || viewModel.isGenerating {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Making a song — \(viewModel.stageLabel)",
+                          systemImage: "waveform")
+                        .font(.footnote.bold())
+                    HStack(alignment: .top) {
+                        Text("Progress and the song's lyrics are on the Create tab.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Cancel", role: .destructive) {
+                            viewModel.cancelGeneration()
+                        }
+                        .font(.footnote)
+                    }
+                }
+                .padding(10)
+                .background(Color.accentColor.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 10))
+            } else if let style = viewModel.pendingCreateStyle {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(viewModel.pendingWaitHeadline
+                            ?? "Next: a \(style.name) song — ready when you are.",
+                          systemImage: "hourglass")
+                        .font(.footnote.bold())
+                    if let detail = viewModel.pendingWaitDetail {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        if viewModel.pendingCreateReady {
+                            Button("Make it now") {
+                                viewModel.continuePendingCreate()
+                            }
+                            .font(.footnote.bold())
+                        }
+                        Spacer()
+                        Button("Cancel") {
+                            viewModel.cancelPendingCreate()
+                        }
+                        .font(.footnote)
+                    }
+                }
+                .padding(10)
+                .background(Color.accentColor.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+    }
+}
+
 /// Shared formatting helpers (Build 12's ContentView helpers, kept).
 enum Format {
     static func bytes(_ bytes: Int64) -> String {

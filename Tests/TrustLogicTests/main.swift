@@ -180,7 +180,8 @@ func wait(
     aceFraction: Double = 1,
     gemmaReady: Bool = false, gemmaActive: Bool = false, gemmaValidating: Bool = false,
     gemmaFailure: String? = nil, gemmaFraction: Double = 0,
-    autoRestartUsed: Bool = false, setupAcknowledged: Bool = true
+    autoRestartUsed: Bool = false, setupAcknowledged: Bool = true,
+    chainArmed: Bool = true
 ) -> PendingWait? {
     PendingWaitLogic.derive(
         aceReady: aceReady, aceActive: aceActive, aceValidating: aceValidating,
@@ -190,7 +191,8 @@ func wait(
         gemmaValidating: gemmaValidating, gemmaFailure: gemmaFailure,
         gemmaFraction: gemmaFraction, gemmaBytesDownloaded: 0, gemmaBytesTotal: 0,
         gemmaLiveBytesPerSecond: -1,
-        autoRestartUsed: autoRestartUsed, setupAcknowledged: setupAcknowledged)
+        autoRestartUsed: autoRestartUsed, setupAcknowledged: setupAcknowledged,
+        chainArmed: chainArmed)
 }
 
 let screenshotState = wait()
@@ -230,6 +232,111 @@ check(wait(aceReady: false, autoRestartUsed: true)?.action == .surfaceStalled,
 let aceFirst = wait(aceReady: false, gemmaActive: true)
 check(aceFirst?.blocker == .aceStep,
       "wait: ACE named first even while Gemma happens to be active")
+
+// MARK: - Build 14: restored (unarmed) waits are display-only
+//
+// The same downloader states as the matrix above, but with the
+// intent RESTORED at launch (chainArmed == false): no action may
+// promise or perform automation — the download landing starts
+// nothing (.awaitUser, autoStartIsTruthful false), and a dead
+// wait surfaces instead of restarting (.surfaceStalled). The
+// blocker/phase derivation is unchanged: the wait is still named
+// and truthful, it just never acts on its own.
+
+let restoredScreenshot = wait(chainArmed: false)
+check(restoredScreenshot?.blocker == .gemma
+      && restoredScreenshot?.phase == .stalled(reason: nil)
+      && restoredScreenshot?.action == .surfaceStalled
+      && restoredScreenshot?.autoStartIsTruthful == false,
+      "wait/unarmed: screenshot state -> gemma/stalled/SURFACE (no launch auto-restart)")
+let restoredGemmaDL = wait(gemmaActive: true, gemmaFraction: 0.4, chainArmed: false)
+check(restoredGemmaDL?.phase == .downloading && restoredGemmaDL?.action == .awaitUser
+      && restoredGemmaDL?.autoStartIsTruthful == false,
+      "wait/unarmed: Gemma downloading -> downloading/awaitUser, auto-start NOT truthful")
+let restoredGemmaVer = wait(gemmaActive: true, gemmaValidating: true, gemmaFraction: 1, chainArmed: false)
+check(restoredGemmaVer?.phase == .verifying && restoredGemmaVer?.action == .awaitUser,
+      "wait/unarmed: Gemma verifying -> verifying/awaitUser")
+let restoredAceDL = wait(aceReady: false, aceActive: true, aceFraction: 0.5, chainArmed: false)
+check(restoredAceDL?.blocker == .aceStep && restoredAceDL?.action == .awaitUser,
+      "wait/unarmed: ACE downloading -> awaitUser (its landing starts nothing)")
+check(wait(aceReady: false, chainArmed: false)?.action == .surfaceStalled,
+      "wait/unarmed: ACE dead -> surface, never restartACE")
+check(wait(gemmaReady: true, chainArmed: false) == nil,
+      "wait/unarmed: both ready -> no wait state (Make it now is the surface)")
+
+// MARK: - Build 14: launch gate — init-order simulation
+//
+// The Build 13 defect, replayed against LaunchGate: the
+// downloaders emit their current snapshot synchronously when the
+// handlers attach during init, and the handler Tasks run only
+// after init returns — so a completion can be delivered at ANY
+// point relative to the restore flag. The fake handler below
+// mirrors GenerationViewModel.advancePendingIntentIfPermitted:
+// it consults the gate (and nothing else) before "starting" the
+// chain. EVERY ordering must be safe without a user act; with a
+// user act, the advance additionally requires the foreground.
+
+final class FakeChain {
+    var gate = LaunchGate()
+    var intentParked = true
+    private(set) var starts = 0
+    /// A downloader .complete snapshot (or the didBecomeActive
+    /// re-check) reaches the handler.
+    func completionDelivered(appForeground: Bool) {
+        if intentParked, gate.mayAdvanceChain(appForeground: appForeground) {
+            starts += 1
+            intentParked = false
+        }
+    }
+    func restorePassEnded() { gate.finishRestore() }
+    func userTapped() { gate.armByUser() }
+}
+
+// André's Build 13 launch, exactly: ACE already complete, the
+// intent restored, Gemma's completion able to land at any time.
+let launchReplay = FakeChain()
+launchReplay.completionDelivered(appForeground: true)   // during init, before restore ends
+launchReplay.restorePassEnded()
+launchReplay.completionDelivered(appForeground: true)   // after init, foreground, NO user act
+check(launchReplay.starts == 0,
+      "gate: Build 13 init ordering + restored intent -> chain NEVER starts unasked")
+launchReplay.completionDelivered(appForeground: false)  // background-wake completion
+check(launchReplay.starts == 0,
+      "gate: background completion for a restored intent -> still no start")
+// The user now acts ("Make it now" / a fresh style tap): the
+// very next delivery may advance — in the foreground.
+launchReplay.userTapped()
+launchReplay.completionDelivered(appForeground: false)
+check(launchReplay.starts == 0,
+      "gate: armed but backgrounded -> deferred, no background start")
+launchReplay.completionDelivered(appForeground: true)   // didBecomeActive re-check
+check(launchReplay.starts == 1,
+      "gate: armed + foreground -> the advance happens exactly once")
+
+// The in-session flow Build 12 shipped (tap first, downloads
+// land later) is preserved: arm precedes restore-end here only
+// as a paranoid ordering — the advance still waits for both.
+let inSession = FakeChain()
+inSession.userTapped()
+inSession.completionDelivered(appForeground: true)      // before restore finished
+check(inSession.starts == 0,
+      "gate: armed before restore end -> no advance until restore finishes")
+inSession.restorePassEnded()
+inSession.completionDelivered(appForeground: true)
+check(inSession.starts == 1,
+      "gate: in-session tap + downloads land in foreground -> chain starts (Build 12 behaviour kept)")
+
+// The gate's second lock: auto-restart of a dead download is an
+// in-session-only act, independent of the derivation.
+var restartGate = LaunchGate()
+check(restartGate.mayAutoRestart == false,
+      "gate: no auto-restart before restore ends")
+restartGate.finishRestore()
+check(restartGate.mayAutoRestart == false,
+      "gate: no auto-restart for a restored intent (restore done, user has not acted)")
+restartGate.armByUser()
+check(restartGate.mayAutoRestart == true,
+      "gate: auto-restart permitted only once the user has acted this session")
 
 if failures > 0 {
     print("\n\(failures) FAILURE(S)")

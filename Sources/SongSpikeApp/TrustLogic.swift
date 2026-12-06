@@ -239,15 +239,24 @@ enum PendingPhase: Equatable, Sendable {
 /// What the app does about the wait — derived, so the UI copy and
 /// the reconciliation action can never disagree.
 enum PendingAction: Equatable, Sendable {
-    /// Genuinely in flight: "starts automatically" is truthful.
+    /// Genuinely in flight AND the user asked for this song in
+    /// this session: "starts automatically" is truthful.
     case waitAuto
+    /// Genuinely in flight, but the intent was RESTORED at launch
+    /// (Build 14): the download lands, and then nothing starts —
+    /// the intent surfaces as "Make it now". A restored intent
+    /// never advances on a downloader snapshot, however the
+    /// launch ordering falls out (crash review #1).
+    case awaitUser
     /// Dead wait: restart the Gemma download (once per launch).
     case restartGemma
     /// Dead wait: restart the ACE-Step download (once per launch).
     case restartACE
     /// Dead wait, already auto-restarted once this launch (or the
-    /// setup intro has not been acknowledged): say so plainly and
-    /// let the user act — never loop, never lie about automation.
+    /// setup intro has not been acknowledged, or the intent was
+    /// restored at launch and the user has not acted): say so
+    /// plainly and let the user act — never loop, never lie
+    /// about automation.
     case surfaceStalled
 }
 
@@ -269,6 +278,12 @@ struct PendingWait: Equatable, Sendable {
 /// Derives the pending intent's wait state from the two
 /// downloaders' primitive states. Returns nil when nothing is
 /// awaited (both ready — the caller starts or offers the chain).
+///
+/// Build 14 adds `chainArmed`: whether the user created the
+/// intent in THIS process. A restored intent (not armed) derives
+/// display-only actions — `.awaitUser` while its download is in
+/// flight, `.surfaceStalled` when it is dead — because launch
+/// and restore never start work (see LaunchGate below).
 ///
 /// Build 12 exists because Build 11 never derived this: the
 /// intent waited on "the downloads" as an undifferentiated whole,
@@ -296,7 +311,8 @@ enum PendingWaitLogic {
         gemmaBytesTotal: Int64,
         gemmaLiveBytesPerSecond: Double,
         autoRestartUsed: Bool,
-        setupAcknowledged: Bool
+        setupAcknowledged: Bool,
+        chainArmed: Bool
     ) -> PendingWait? {
         if !aceReady {
             if aceActive || aceValidating {
@@ -309,7 +325,10 @@ enum PendingWaitLogic {
                     phase: (aceValidating && !aceActive)
                         || (aceValidating && aceFraction >= 0.999)
                         ? .verifying : .downloading,
-                    action: .waitAuto,
+                    // Build 14: "starts automatically" requires
+                    // an in-session request — a restored intent's
+                    // download landing starts nothing by itself.
+                    action: chainArmed ? .waitAuto : .awaitUser,
                     fraction: aceFraction,
                     bytesDownloaded: aceBytesDownloaded,
                     bytesTotal: aceBytesTotal,
@@ -318,7 +337,10 @@ enum PendingWaitLogic {
             return PendingWait(
                 blocker: .aceStep,
                 phase: .stalled(reason: nil),
-                action: (autoRestartUsed || !setupAcknowledged) ? .surfaceStalled : .restartACE,
+                // Build 14: a restored intent's dead wait never
+                // auto-restarts either — it surfaces with a
+                // Resume / Make-it-now action instead.
+                action: (autoRestartUsed || !setupAcknowledged || !chainArmed) ? .surfaceStalled : .restartACE,
                 fraction: aceFraction,
                 bytesDownloaded: aceBytesDownloaded,
                 bytesTotal: aceBytesTotal,
@@ -331,7 +353,7 @@ enum PendingWaitLogic {
                     phase: (gemmaValidating && gemmaFraction >= 0.999)
                         || (gemmaValidating && !gemmaActive)
                         ? .verifying : .downloading,
-                    action: .waitAuto,
+                    action: chainArmed ? .waitAuto : .awaitUser,
                     fraction: gemmaFraction,
                     bytesDownloaded: gemmaBytesDownloaded,
                     bytesTotal: gemmaBytesTotal,
@@ -344,8 +366,11 @@ enum PendingWaitLogic {
                 // present) is handled by the snapshot handler's
                 // own clear-and-explain path — never auto-restart
                 // over it. A reason-less stall is a previous
-                // process's death: that one gets the restart.
-                action: gemmaFailure != nil || autoRestartUsed || !setupAcknowledged
+                // process's death: that one gets the restart —
+                // but only when the user created the wait in
+                // this session (Build 14: a restored intent's
+                // dead wait surfaces instead of restarting).
+                action: gemmaFailure != nil || autoRestartUsed || !setupAcknowledged || !chainArmed
                     ? .surfaceStalled : .restartGemma,
                 fraction: gemmaFraction,
                 bytesDownloaded: gemmaBytesDownloaded,
@@ -379,4 +404,65 @@ enum PendingCreateStore {
     static func clear(documentsDirectory: URL) {
         try? FileManager.default.removeItem(at: fileURL(documentsDirectory: documentsDirectory))
     }
+}
+
+// MARK: - Launch gate (Build 14 / crash review #1 + #2)
+
+/// Build 14: the structural replacement for Build 11's
+/// `launchRestoreDone` boolean — the guard the 2026-12-06 crash
+/// review proved can never work. The boolean was set as the last
+/// line of `GenerationViewModel.init`, but both downloaders emit
+/// their current snapshot synchronously when their handlers are
+/// attached during that same init, and the handlers' work runs in
+/// Tasks that can only execute after init returns — so the first
+/// handler run always saw the flag already true, and a restored
+/// intent started a full Gemma + ACE-Step run at launch, unasked.
+///
+/// This gate makes the invariant independent of that scheduling
+/// race BY CONSTRUCTION. A downloader snapshot (or a return to
+/// the foreground) may advance a parked intent into the create
+/// chain only when ALL THREE hold:
+///
+///   1. `restoreFinished` — the launch restore pass is over;
+///   2. `userArmed` — the user has acted in THIS process (a
+///      style tap, or "Make it now" on a surfaced intent);
+///   3. the app is in the foreground at the moment of advance.
+///
+/// Snapshots arriving before (1) — the exact Build 13 init
+/// ordering — fail the gate. Snapshots arriving after (1) with
+/// no (2) fail it too: a restored intent is DISPLAY ONLY, and
+/// surfaces as a named wait + "Make it now" (the Build 11
+/// promise, now actually enforced). Condition (3) is crash
+/// review #2: a run whose start condition becomes true in a
+/// background wake waits for the next foregrounding instead of
+/// starting GPU work in the background.
+///
+/// The gate is a value type with no inputs but the three facts,
+/// so the host tests drive it through the init-order event
+/// sequences directly (Tests/TrustLogicTests).
+struct LaunchGate: Equatable, Sendable {
+    private(set) var restoreFinished = false
+    private(set) var userArmed = false
+
+    /// Called once, at the end of the launch restore pass.
+    mutating func finishRestore() { restoreFinished = true }
+
+    /// Called ONLY from the user's own entry points (style tap,
+    /// "Make it now") — never from a handler, a restore, or a
+    /// timer.
+    mutating func armByUser() { userArmed = true }
+
+    /// The one question a snapshot/foreground handler asks
+    /// before advancing a parked intent into the create chain.
+    func mayAdvanceChain(appForeground: Bool) -> Bool {
+        restoreFinished && userArmed && appForeground
+    }
+
+    /// May the pending-wait reconciliation perform its one
+    /// auto-restart of a dead download? Only for a wait the user
+    /// created in this session, after restore — a restored
+    /// intent's dead wait surfaces instead (PendingWaitLogic
+    /// derives `.surfaceStalled` for it; this is the second,
+    /// independent lock on the same door).
+    var mayAutoRestart: Bool { restoreFinished && userArmed }
 }

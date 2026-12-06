@@ -194,6 +194,25 @@ struct CreateView: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
+                        if let wait = viewModel.pendingWait,
+                           wait.action == .surfaceStalled {
+                            // Build 14: a surfaced (dead) wait gets
+                            // its Resume right here — a restored
+                            // intent's download no longer restarts
+                            // itself at launch, so the restart is
+                            // the user's tap, named for the blocker
+                            // the wait is actually on.
+                            Button(wait.blocker == .gemma
+                                    ? "Resume writing-model download"
+                                    : "Resume music-model download") {
+                                if wait.blocker == .gemma {
+                                    viewModel.resumeGemmaDownload()
+                                } else {
+                                    viewModel.downloadModels()
+                                }
+                            }
+                            .font(.footnote)
+                        }
                     }
                     Spacer()
                     Button("Cancel") {
@@ -248,8 +267,15 @@ struct CreateView: View {
                         verifyingFileName: viewModel.gemmaSnapshot.verifyingFileName,
                         verifyingFraction: viewModel.gemmaSnapshot.verifyingFraction,
                         verifyingElapsedSeconds: viewModel.gemmaSnapshot.verifyingElapsedSeconds)
-                    Text("Continues in the background if you leave the app. "
-                        + "Your song starts automatically when the download finishes.")
+                    // Build 14: what happens when this download
+                    // lands is stated from the wait's DERIVED
+                    // action, never unconditionally — the
+                    // auto-start sentence is true only for a
+                    // wait the user created in this session
+                    // (.waitAuto); a restored intent lands and
+                    // waits for "Make it now" (.awaitUser); with
+                    // no intent parked, nothing is promised.
+                    Text(gemmaLandingCaption)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -259,6 +285,22 @@ struct CreateView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    /// Build 14: the Gemma download block's landing caption,
+    /// derived from the pending wait's action (see the call
+    /// site). The three truths, kept separate.
+    private var gemmaLandingCaption: String {
+        switch viewModel.pendingWait?.action {
+        case .waitAuto:
+            return "Continues in the background if you leave the app. "
+                + "Your song starts automatically when the download finishes."
+        case .awaitUser:
+            return "Continues in the background if you leave the app. "
+                + "When it lands, tap Make it now — a saved request never starts on its own."
+        default:
+            return "Continues in the background if you leave the app."
         }
     }
 

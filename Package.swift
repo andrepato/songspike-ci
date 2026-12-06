@@ -43,8 +43,24 @@ if withACE {
         .package(
             url: "https://github.com/ml-explore/mlx-swift-lm.git", exact: "3.32.3",
             traits: ["FoundationModelsIntegration"]))
+    // Build 14 (crash review #6): swift-transformers was
+    // `from: "1.3.5"` — a floating range — and no app-level
+    // Package.resolved was committed, so CI resolved fresh on
+    // every build and "identical source" did not guarantee an
+    // identical binary. It is now pinned EXACTLY, at 1.4.0 —
+    // the version the Build 12 and Build 13 CI runs both
+    // actually resolved (verified in their logs) — and the
+    // generated Package.resolved is committed alongside.
     packageDependencies.append(
-        .package(url: "https://github.com/huggingface/swift-transformers.git", from: "1.3.5"))
+        .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.4.0"))
+    // Build 14: mlx-swift as a DIRECT dependency (same URL and
+    // exact 0.32.3 pin the vendored engine declares) so the app
+    // target may import MLX itself — GemmaSongwriter's Build 14
+    // error-protection wrap uses MLX's withError /
+    // withErrorHandler, which Builds ≤ 13 only reached
+    // transitively through ACEStepCore.
+    packageDependencies.append(
+        .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.32.3"))
     // NOTE (Build 9): swift-crypto arrives transitively via
     // swift-transformers' Hub target. Its platform-conditional
     // shim targets make xtool's app fabrication fail on planned-
@@ -55,6 +71,9 @@ if withACE {
         .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
         .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
         .product(name: "Tokenizers", package: "swift-transformers"),
+        // Build 14: direct MLX product for GemmaSongwriter's
+        // error-protection wrap (see the dependency note above).
+        .product(name: "MLX", package: "mlx-swift"),
     ])
 }
 

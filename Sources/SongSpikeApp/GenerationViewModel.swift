@@ -73,10 +73,12 @@ final class GenerationViewModel: ObservableObject {
     /// on downloads, as a PERSISTED intent — Build 10 kept this in
     /// memory only, so a relaunch during the writing-model
     /// download silently broke the "starts automatically" promise.
-    /// The intent survives in Documents (PendingCreateStore): when
-    /// the downloads complete, the chain resumes on its own; when
-    /// the app relaunches with everything already ready, the
-    /// Create section surfaces it as a one-tap Continue.
+    /// The intent survives in Documents (PendingCreateStore).
+    /// Build 14 (crash review #1): the resume is split by origin —
+    /// an intent created by a tap in THIS process resumes on its
+    /// own when the downloads land (foreground only); an intent
+    /// RESTORED at launch never advances on its own and surfaces
+    /// as a named wait / one-tap "Make it now" instead.
     @Published private(set) var pendingCreateStyle: SongStyle?
     /// Build 12: the pending intent's DERIVED wait state — which
     /// download blocks it (named), what that download is verifiably
@@ -87,8 +89,11 @@ final class GenerationViewModel: ObservableObject {
     /// nothing was running — André's 2026-12-05 screenshot:
     /// bundles ready, Stage Idle, a song "waiting" on nothing.
     /// The wait is now derived (PendingWaitLogic, host-tested)
-    /// and reconciled: a dead wait restarts its download once per
-    /// launch, or says plainly that it stopped.
+    /// and reconciled: a dead wait the user created in this
+    /// session restarts its download once per launch, or says
+    /// plainly that it stopped. Build 14: a RESTORED intent's
+    /// wait is display-only — it never restarts and never
+    /// auto-starts; it surfaces with Resume / "Make it now".
     @Published private(set) var pendingWait: PendingWait?
     /// Build 12: the one auto-restart a dead wait gets per launch
     /// (a restart that also dies must surface, not loop).
@@ -119,11 +124,18 @@ final class GenerationViewModel: ObservableObject {
     /// so up front; a smaller device gets the int4 tier picked
     /// automatically.
     @Published private(set) var capability: DeviceCapability = .capable(preferredTier: .int8)
-    /// True once init has finished restoring state. The download
-    /// snapshot handlers auto-continue a pending create intent
-    /// only after this point — at launch itself, a restored intent
-    /// surfaces as Continue instead of starting a song unasked.
-    private var launchRestoreDone = false
+    /// Build 14 (crash review #1): the launch gate — the
+    /// structural replacement for Build 11's `launchRestoreDone`
+    /// boolean, which the review proved could never block the
+    /// first snapshot (it was set at the end of init; the
+    /// handlers' Tasks run only after init returns, so they
+    /// always saw it true, and a restored intent started a full
+    /// song run at launch, unasked). A parked intent now advances
+    /// into the create chain only when the gate's three facts all
+    /// hold — restore finished, the user acted in THIS process,
+    /// and the app is in the foreground. See LaunchGate in
+    /// TrustLogic.swift; the ordering is host-tested there.
+    private var launchGate = LaunchGate()
     /// Build 10 (generation engagement): the song being created
     /// right now — title + full lyrics are published the moment
     /// Gemma's writing lands, so the user reads the song while
@@ -186,6 +198,11 @@ final class GenerationViewModel: ObservableObject {
     private var stagePeakMB: [String: Double] = [:]
     private var lastRecorderWrite = Date.distantPast
     private var resignObserver: NSObjectProtocol?
+    /// Build 14 (fix 2): the return-to-foreground observer — a
+    /// parked intent whose start condition became true while the
+    /// app was backgrounded is re-evaluated HERE, in the
+    /// foreground, never in the background wake itself.
+    private var foregroundObserver: NSObjectProtocol?
     /// Build 7 (lifecycle): the background-task assertion held while a
     /// background stop drains the in-flight GPU command buffer.
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -249,6 +266,13 @@ final class GenerationViewModel: ObservableObject {
         switch wait.action {
         case .waitAuto:
             return "It starts automatically when that finishes — no need to tap again."
+        case .awaitUser:
+            // Build 14: the intent was restored at launch. The
+            // download landing starts nothing by itself — the
+            // song is the user's to start, with one tap.
+            return "This request was saved before SongSpike was last closed, "
+                + "so nothing starts on its own. When this finishes, "
+                + "tap \u{201C}Make it now\u{201D} and your \(style.name) song starts."
         case .restartGemma:
             return "That download had stopped, so SongSpike restarted it. "
                 + "Your \(style.name) song starts automatically when it lands."
@@ -293,10 +317,13 @@ final class GenerationViewModel: ObservableObject {
     /// Build 12: derive the pending intent's wait state from the
     /// two downloaders' live snapshots, and RECONCILE it — a wait
     /// whose download is not running is acted on (one restart per
-    /// launch), never just displayed. Called from both snapshot
+    /// launch, for an in-session intent), never just displayed.
+    /// Build 14: the reconciliation is gated — a restored intent
+    /// is display-only, so at launch this derives and publishes
+    /// the wait but performs no action. Called from both snapshot
     /// handlers, from setPendingCreate, and at the end of launch
     /// restore (display-only there: the restores' own emissions
-    /// drive the first action).
+    /// drive the first derivation).
     private func recomputePendingWait(allowAction: Bool = true) {
         guard pendingCreateStyle != nil else {
             if pendingWait != nil { pendingWait = nil }
@@ -323,9 +350,18 @@ final class GenerationViewModel: ObservableObject {
             gemmaBytesTotal: gemmaSnapshot.bytesTotal,
             gemmaLiveBytesPerSecond: gemmaSnapshot.liveBytesPerSecond,
             autoRestartUsed: pendingAutoRestartUsed,
-            setupAcknowledged: setupAcknowledged)
+            setupAcknowledged: setupAcknowledged,
+            // Build 14: only a wait the user created in THIS
+            // session may derive automation (auto-start on land,
+            // one auto-restart). A restored intent derives
+            // display-only actions.
+            chainArmed: launchGate.userArmed)
         if wait != pendingWait { pendingWait = wait }
-        guard allowAction, launchRestoreDone, let wait else { return }
+        // Build 14: the gate is the second, independent lock —
+        // even if a restart action were somehow derived for a
+        // restored intent, it cannot execute before the user
+        // has acted in this process.
+        guard allowAction, launchGate.mayAutoRestart, let wait else { return }
         switch wait.action {
         case .restartGemma:
             pendingAutoRestartUsed = true
@@ -333,7 +369,7 @@ final class GenerationViewModel: ObservableObject {
         case .restartACE:
             pendingAutoRestartUsed = true
             downloadModels()
-        case .waitAuto, .surfaceStalled:
+        case .waitAuto, .awaitUser, .surfaceStalled:
             break
         }
     }
@@ -349,6 +385,39 @@ final class GenerationViewModel: ObservableObject {
     func continuePendingCreate() {
         guard let style = pendingCreateStyle else { return }
         createSong(style: style)
+    }
+
+    /// Build 14 (crash review #1 + #2): the ONLY path by which a
+    /// downloader snapshot — or a return to the foreground — may
+    /// advance a parked intent into the create chain. The
+    /// LaunchGate decides, from facts that do not depend on
+    /// snapshot timing: restore finished, the user acted in this
+    /// process, and the app is in the foreground right now. A
+    /// snapshot that arrives during init (the Build 13 ordering:
+    /// the downloaders emit synchronously on handler attachment,
+    /// the handler Tasks run after init) fails the first fact; a
+    /// restored intent with no user act fails the second; a
+    /// completion delivered in a background wake fails the third
+    /// and is re-evaluated by the didBecomeActive observer when
+    /// the user returns. Failing the gate is not an error — the
+    /// handlers still publish the snapshot and derive the wait;
+    /// only the advance is withheld.
+    private func advancePendingIntentIfPermitted() {
+        guard launchGate.mayAdvanceChain(appForeground: appIsActive),
+              let style = pendingCreateStyle,
+              !isGenerating, !isCreatingSong else { return }
+        advanceCreateChain(style: style)
+    }
+
+    /// The app's foreground state, read on the main actor (the
+    /// view model is @MainActor; the downloaders' `await` form
+    /// exists because they read it off-actor).
+    private var appIsActive: Bool {
+        #if canImport(UIKit)
+        return UIApplication.shared.applicationState == .active
+        #else
+        return true
+        #endif
     }
 
     init() {
@@ -458,21 +527,49 @@ final class GenerationViewModel: ObservableObject {
                 self.cancellation.requestBackgroundStop()
             }
         }
+        // Build 14 (fix 2): on returning to the foreground,
+        // re-derive the parked intent's wait and re-run the
+        // gated advance — this is where a start condition that
+        // became true in a background wake (downloads completed
+        // while the app was suspended) takes effect, in the
+        // foreground, for an intent the user armed this session.
+        // An unarmed (restored) intent only refreshes its
+        // display here; the gate withholds the advance.
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.recomputePendingWait()
+                self.advancePendingIntentIfPermitted()
+            }
+        }
         wireDownloader()
         wireGemmaDownloader()
-        // Re-attach to the background session and auto-resume an
-        // interrupted download from the persisted state.
-        downloader.restore()
-        gemmaDownloader.restore()
+        // Build 14 (crash review, Codex #4): restore ownership is
+        // the APP DELEGATE's alone — it restores both downloaders
+        // in didFinishLaunching (which precedes this init) and on
+        // background-URL-session wakes, where no view model may
+        // exist. Builds ≤ 13 restored AGAIN here, doubling the
+        // session attachment, task enumeration and snapshot
+        // emissions in the launch window. The view model loses
+        // nothing: attaching `onSnapshot` above emits each
+        // downloader's current snapshot synchronously, so the
+        // restored state arrives through the handlers exactly as
+        // before — display-only, per the launch gate.
         // Build 4: validate what earlier builds called complete —
         // a corrupt file (André's turbo model) is repaired here,
         // before it can poison a generation.
         downloader.repairScan(tier: tier)
-        // Build 11 (P0.6): restore a persisted create intent. The
-        // snapshot handlers will resume the chain when the
-        // downloads complete; if everything is already ready, the
-        // Create section surfaces it as Continue (no song starts
-        // unasked at launch — see launchRestoreDone).
+        // Build 11 (P0.6): restore a persisted create intent.
+        // Build 14: the intent restores as DISPLAY ONLY — the
+        // snapshot handlers cannot resume the chain from it
+        // (the launch gate requires a user act in this process),
+        // so it surfaces as a named wait, and as "Make it now"
+        // when its downloads are ready. Build 11's comment here
+        // promised exactly this; its `launchRestoreDone` guard
+        // could not keep the promise (crash review #1).
         if let intent = PendingCreateStore.load(documentsDirectory: documentsDirectory),
            let style = SongStyle.all.first(where: { $0.name == intent.styleName }) {
             pendingStyle = style
@@ -484,11 +581,15 @@ final class GenerationViewModel: ObservableObject {
         needsSetupIntro = !setupAcknowledged
         // Build 12: the restored intent's wait state is derived
         // for display now; the restores' snapshot emissions (they
-        // arrive after this init) drive the first reconciliation
-        // action — a dead wait restarts its download from there,
-        // not from a half-restored init.
+        // arrive after this init) re-derive it through the
+        // handlers — display-only, per the launch gate: a dead
+        // wait no longer restarts its download from here.
         recomputePendingWait(allowAction: false)
-        launchRestoreDone = true
+        // Build 14: the restore pass ends HERE. Finishing it does
+        // not arm anything — the gate still requires a user act
+        // and the foreground before any snapshot may advance the
+        // restored intent (LaunchGate).
+        launchGate.finishRestore()
     }
 
     private func wireDownloader() {
@@ -519,14 +620,19 @@ final class GenerationViewModel: ObservableObject {
                     // Build 11 (P0.6): a pending create intent
                     // resumes the chain the moment the music
                     // models land — the promise the Create tap
-                    // made, kept across relaunches. (Not during
-                    // launch restore itself: there the intent
-                    // surfaces as Continue instead.)
-                    if self.launchRestoreDone,
-                       let style = self.pendingCreateStyle,
-                       !self.isGenerating, !self.isCreatingSong {
-                        self.createSong(style: style)
-                    }
+                    // made, kept across relaunches.
+                    // Build 14 (crash review #1): that resume now
+                    // goes through the launch gate. A snapshot
+                    // delivered during launch restore, or for an
+                    // intent restored from a previous session, or
+                    // in a background wake, publishes and derives
+                    // the wait but starts NOTHING — the advance
+                    // happens only for an intent the user created
+                    // in this process, in the foreground. (Builds
+                    // ≤ 13 called createSong directly here, gated
+                    // by the launchRestoreDone boolean the review
+                    // proved always-true at first delivery.)
+                    self.advancePendingIntentIfPermitted()
                 }
                 // Build 12: keep the intent's wait state (and its
                 // reconciliation) in step with this downloader.
@@ -569,19 +675,31 @@ final class GenerationViewModel: ObservableObject {
                 // so that .idle stranded the intent forever).
                 self.refreshSetupIntro()
                 self.recomputePendingWait()
-                guard self.launchRestoreDone,
-                      let style = self.pendingCreateStyle else { return }
+                // Build 14 (crash review #1): the terminal cases
+                // split by what they DO. A completion may advance
+                // the chain — through the launch gate only, so a
+                // restored intent or a background-wake completion
+                // starts nothing. A failure starts no work either
+                // way; it clears the intent and explains, exactly
+                // as Build 12 did (a .failed status is an
+                // in-process event — a previous process's failure
+                // arrives as .idle, whose derived wait surfaces
+                // above, so no launch path is hidden here).
                 switch snapshot.status {
                 case .complete:
-                    self.createSong(style: style)
+                    self.advancePendingIntentIfPermitted()
                 case .failed(let message):
-                    self.clearPendingCreate()
-                    self.createFeedback = message
+                    if self.pendingCreateStyle != nil {
+                        self.clearPendingCreate()
+                        self.createFeedback = message
+                    }
                 case .insufficientSpace(let needed, let available):
-                    self.clearPendingCreate()
-                    self.createFeedback = "Not enough free space for the writing model — "
-                        + "it needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) more, "
-                        + "but only \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is free."
+                    if self.pendingCreateStyle != nil {
+                        self.clearPendingCreate()
+                        self.createFeedback = "Not enough free space for the writing model — "
+                            + "it needs \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) more, "
+                            + "but only \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is free."
+                    }
                 default:
                     break
                 }
@@ -692,6 +810,16 @@ final class GenerationViewModel: ObservableObject {
 
     func generate() {
         guard !isGenerating else { return }
+        // Build 14 (crash review #2): the manual path obeys the
+        // same foreground-only rule as the create chain — a GPU
+        // run never starts while the app is backgrounded.
+        #if canImport(UIKit)
+        guard appIsActive else {
+            errorMessage = "Songs are made with SongSpike open — "
+                + "generation does not start in the background."
+            return
+        }
+        #endif
         // Build 7 (review fix 6): never start a load while the
         // downloader is active or a validation/repair scan is running
         // — a scan can delete/replace the very files being loaded
@@ -940,7 +1068,27 @@ final class GenerationViewModel: ObservableObject {
     /// → ACE-Step performs it. The style is the ONLY choice (Build
     /// 10); everything else stays automatic — per-tap variation
     /// rotates mood/theme inside the style.
+    /// The user's own entry point: the style sheet's tap and the
+    /// parked intent's "Make it now" (via continuePendingCreate)
+    /// are the ONLY callers. Build 14 (crash review #1): a tap
+    /// here is what ARMS the launch gate for this process — the
+    /// snapshot handlers may then (and only then) advance the
+    /// intent this tap parks, when its downloads land, in the
+    /// foreground. Handlers never call this function; they call
+    /// advancePendingIntentIfPermitted, which consults the gate
+    /// and, when permitted, advanceCreateChain below.
     func createSong(style: SongStyle) {
+        launchGate.armByUser()
+        advanceCreateChain(style: style)
+    }
+
+    /// The create chain's branching, shared by the user's tap
+    /// (via createSong) and by a permitted snapshot/foreground
+    /// advance (via advancePendingIntentIfPermitted): wait on the
+    /// downloads (persisted intent), start the writing model's
+    /// download, or — everything ready — start the chain through
+    /// the foreground choke point.
+    private func advanceCreateChain(style: SongStyle) {
         pendingStyle = style
         // Build 11 (P0.1): EVERY outcome of a Create tap is visible
         // in the Create section. Build 10's first guard returned
@@ -1013,14 +1161,36 @@ final class GenerationViewModel: ObservableObject {
             // First tap without the writing model: start its
             // download (visible progress under the button); the
             // snapshot handler continues the chain automatically
-            // when the download lands and verifies.
+            // when the download lands and verifies — gated, per
+            // Build 14, on this session's tap having armed it.
             setPendingCreate(style: style)
             createFeedback = nil
             gemmaDownloader.start()
             return
         }
-        clearPendingCreate()
         createFeedback = nil
+        startGemmaChainIfForeground(style: style)
+    }
+
+    /// Build 14 (crash review #2): the single choke point where
+    /// a create chain actually starts its GPU work. A run never
+    /// starts in the background: if the start condition became
+    /// true in a background wake (downloads completed while the
+    /// app was suspended), the intent stays parked and the
+    /// didBecomeActive observer re-runs the gated advance when
+    /// the user returns — the chain then starts here, in the
+    /// foreground. The parked intent + the feedback line make
+    /// the deferral visible, never silent.
+    private func startGemmaChainIfForeground(style: SongStyle) {
+        #if canImport(UIKit)
+        guard appIsActive else {
+            setPendingCreate(style: style)
+            createFeedback = "Your \(style.name) song is ready to make — "
+                + "it starts when SongSpike is in front of you."
+            return
+        }
+        #endif
+        clearPendingCreate()
         runGemmaChain(style: style)
     }
 

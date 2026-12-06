@@ -119,25 +119,38 @@ enum GemmaWritingLog {
 private enum GemmaErrorRecorder {
     static let fileName = "mlx-last-error.txt"
 
-    private static let lock = NSLock()
-    private static var recorded = false
+    /// The first-only claim, lock-guarded inside an
+    /// @unchecked Sendable state object — the vendored
+    /// recorder's own shape (a bare static var is not
+    /// concurrency-safe under Swift 6).
+    private final class State: @unchecked Sendable {
+        static let shared = State()
+        private let lock = NSLock()
+        private var recorded = false
+
+        func reset() {
+            lock.lock()
+            recorded = false
+            lock.unlock()
+        }
+
+        func claimFirst() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if recorded { return false }
+            recorded = true
+            return true
+        }
+    }
 
     static func beginRun(documentsDirectory: URL) {
-        lock.lock()
-        recorded = false
-        lock.unlock()
+        State.shared.reset()
         try? FileManager.default.removeItem(
             at: documentsDirectory.appendingPathComponent(fileName))
     }
 
     static func record(_ message: String, documentsDirectory: URL) {
-        lock.lock()
-        if recorded {
-            lock.unlock()
-            return
-        }
-        recorded = true
-        lock.unlock()
+        guard State.shared.claimFirst() else { return }
         let stamp = ISO8601DateFormatter().string(from: Date())
         try? "\(stamp) \(message)\n".write(
             to: documentsDirectory.appendingPathComponent(fileName),

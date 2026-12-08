@@ -97,9 +97,15 @@ jobs:
             || { echo "ERROR: engine symbols missing — engine not linked"; exit 1; }
           du -sh SongSpike.app
 
+      - name: Collect dSYM
+        run: |
+          cp -R "$(find . -name '*.app.dSYM' | head -1)" ./SongSpike.app.dSYM
+
       - name: Upload unsigned .app artifact
         uses: actions/upload-artifact@v4
         with:
           name: SongSpike-app-unsigned
-          path: SongSpike.app
+          path:
+            - SongSpike.app
+            - SongSpike.app.dSYM
           retention-days: 30

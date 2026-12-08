@@ -144,29 +144,32 @@ struct RunStatusBanner: View {
                 .padding(10)
                 .background(Color.accentColor.opacity(0.10),
                             in: RoundedRectangle(cornerRadius: 10))
-            } else if let style = viewModel.pendingCreateStyle {
+            } else if let presentation = viewModel.pendingPresentation {
+                // Build 15: the banner renders the ONE shared
+                // presentation of the wait — headline, detail
+                // and the COMPLETE action set from
+                // PendingWaitPresentation. Builds 13/14 rendered
+                // the headline/detail but composed the buttons
+                // locally (Make-it-now-or-nothing + Cancel), so
+                // the launch tab's card for a dead wait offered
+                // no Resume while the Create tab did (André's
+                // 2026-12-08 screenshot).
                 VStack(alignment: .leading, spacing: 6) {
-                    Label(viewModel.pendingWaitHeadline
-                            ?? "Next: a \(style.name) song — ready when you are.",
-                          systemImage: "hourglass")
+                    Label(presentation.headline, systemImage: "hourglass")
                         .font(.footnote.bold())
-                    if let detail = viewModel.pendingWaitDetail {
+                    if let detail = presentation.detail {
                         Text(detail)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    HStack {
-                        if viewModel.pendingCreateReady {
-                            Button("Make it now") {
-                                viewModel.continuePendingCreate()
+                    HStack(spacing: 16) {
+                        ForEach(presentation.actions, id: \.self) { action in
+                            Button(action.title) {
+                                viewModel.performPendingAction(action)
                             }
-                            .font(.footnote.bold())
+                            .font(action == .makeItNow ? .footnote.bold() : .footnote)
                         }
                         Spacer()
-                        Button("Cancel") {
-                            viewModel.cancelPendingCreate()
-                        }
-                        .font(.footnote)
                     }
                 }
                 .padding(10)

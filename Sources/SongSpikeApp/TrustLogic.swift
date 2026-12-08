@@ -217,7 +217,7 @@ enum VariationStore {
 
 /// Which unfinished download a pending create intent is actually
 /// waiting on — NAMED, never the generic plural "the downloads".
-enum PendingBlocker: Equatable, Sendable {
+enum PendingBlocker: Equatable, Hashable, Sendable {
     case aceStep
     case gemma
 }
@@ -378,6 +378,169 @@ enum PendingWaitLogic {
                 liveBytesPerSecond: -1)
         }
         return nil
+    }
+}
+
+// MARK: - Pending-wait presentation (Build 15)
+
+/// One action a surface may offer for a pending intent. The SET
+/// is part of the presentation value: a surface renders exactly
+/// these actions, never a subset it composes itself.
+enum PendingWaitAction: Equatable, Hashable, Sendable {
+    /// Restart the named blocker's download (a dead wait's
+    /// user-driven restart — the launch gate forbids the app
+    /// doing this on its own for a restored intent).
+    case resume(PendingBlocker)
+    /// Everything the intent needs is downloaded: start the
+    /// chain now, on the user's tap.
+    case makeItNow
+    /// Drop the parked request.
+    case cancel
+
+    /// The button title — part of the presentation, so every
+    /// surface's button for the same action reads the same.
+    var title: String {
+        switch self {
+        case .resume(.gemma): return "Resume writing-model download"
+        case .resume(.aceStep): return "Resume music-model download"
+        case .makeItNow: return "Make it now"
+        case .cancel: return "Cancel"
+        }
+    }
+}
+
+/// Build 15: THE presentation of a pending intent's wait —
+/// headline, detail and the complete action set, computed ONCE
+/// from the derived wait (PendingWaitLogic) plus the
+/// everything-ready fact. Every surface that shows this state —
+/// the RunStatusBanner on Models and Songs, the Create tab's
+/// pending block, the Models writing-model entry — renders THIS
+/// value. No surface composes its own detail text or its own
+/// subset of actions for the wait again.
+///
+/// Builds 12–14 each fixed the derivation they were aimed at and
+/// left sibling renderings deriving the same state their own
+/// way. André's 2026-12-08 screenshot (Build 14, Models tab) is
+/// the proof: one card whose headline said the writing-model
+/// download "is not running" while its own detail line claimed
+/// "SongSpike restarted it. Your Rock song starts automatically
+/// when it lands" — the headline was keyed on (blocker, phase),
+/// the detail on action, in two separate computed properties,
+/// and the restart copy asserted as a completed fact something
+/// the derivation could not guarantee at render time; the same
+/// card offered only Cancel, the Resume living on another tab.
+/// Keying every string on the FULL wait (blocker × phase ×
+/// action) in this one value makes that class of disagreement
+/// unrepresentable, and the host tests assert the rendered
+/// strings themselves (Tests/TrustLogicTests).
+struct PendingWaitPresentation: Equatable, Sendable {
+    var headline: String
+    var detail: String?
+    var actions: [PendingWaitAction]
+    /// The blocker is mid-transfer: surfaces show its live
+    /// progress figures (from the wait) under the headline.
+    var showsProgress: Bool
+
+    /// The one construction — called only for a parked intent,
+    /// and always returns its presentation. `wait == nil` means
+    /// both downloads are ready: the offer is "Make it now" when
+    /// the chain can start this moment (`createReady`), and a
+    /// cancellable parked note in the brief window where the
+    /// files are all on disk but a final check is still running
+    /// (Build 14 showed a headline-less Cancel there; the state
+    /// stays reachable, now with its headline).
+    static func make(
+        styleName: String,
+        wait: PendingWait?,
+        createReady: Bool
+    ) -> PendingWaitPresentation? {
+        guard let wait else {
+            return PendingWaitPresentation(
+                headline: "Next: a \(styleName) song — everything it needs is downloaded.",
+                detail: createReady
+                    ? "Tap \u{201C}Make it now\u{201D} and your \(styleName) song starts."
+                    : nil,
+                actions: createReady ? [.makeItNow, .cancel] : [.cancel],
+                showsProgress: false)
+        }
+        let headline: String
+        switch (wait.blocker, wait.phase) {
+        case (.aceStep, .downloading):
+            headline = "Next: a \(styleName) song — waiting for the music models to download."
+        case (.aceStep, .verifying):
+            headline = "Next: a \(styleName) song — the music models are downloaded; their files are being verified."
+        case (.gemma, .downloading):
+            headline = "Next: a \(styleName) song — waiting for the writing model (Gemma) to download."
+        case (.gemma, .verifying):
+            headline = "Next: a \(styleName) song — the writing model is downloaded; its files are being verified."
+        case (.aceStep, .stalled(_)):
+            headline = "Next: a \(styleName) song — but the music-model download is not running."
+        case (.gemma, .stalled(_)):
+            headline = "Next: a \(styleName) song — but the writing-model download is not running."
+        }
+        let detail: String
+        let actions: [PendingWaitAction]
+        switch wait.action {
+        case .waitAuto:
+            // In flight AND asked for in this session: the
+            // auto-start promise is the derivation's own truth.
+            detail = "It starts automatically when that finishes — no need to tap again."
+            actions = [.cancel]
+        case .awaitUser:
+            // In flight, but the intent was restored at launch:
+            // the landing starts nothing by itself.
+            detail = "This request was saved before SongSpike was last closed, "
+                + "so nothing starts on its own. When this finishes, "
+                + "tap \u{201C}Make it now\u{201D} and your \(styleName) song starts."
+            actions = [.cancel]
+        case .restartGemma, .restartACE:
+            // The reconciliation performs this restart in the
+            // same pass that publishes the wait — stated as the
+            // ongoing act it is, never as a completed fact the
+            // render cannot verify (the Build 14 screenshot's
+            // "SongSpike restarted it" over a download that was
+            // not, in the end, running).
+            detail = "That download had stopped. SongSpike is restarting it — "
+                + "your \(styleName) song starts automatically when it lands."
+            actions = [.cancel]
+        case .surfaceStalled:
+            // A dead wait the app will not restart on its own:
+            // the words name exactly the actions offered below
+            // them — Resume and Cancel, on EVERY surface.
+            if case .stalled(let reason) = wait.phase, let reason {
+                detail = "It stopped: \(reason) "
+                    + "Tap Resume to restart the download, or Cancel to drop the request."
+            } else {
+                detail = "It stopped and did not restart on its own. "
+                    + "Tap Resume to restart the download, or Cancel to drop the request."
+            }
+            actions = [.resume(wait.blocker), .cancel]
+        }
+        return PendingWaitPresentation(
+            headline: headline,
+            detail: detail,
+            actions: actions,
+            showsProgress: wait.phase == .downloading)
+    }
+
+    /// What happens when the writing-model download lands,
+    /// stated from the wait's derived action — the Create tab's
+    /// Gemma download block used to compose this itself (Build
+    /// 14); it now renders this shared derivation. The three
+    /// truths, kept separate: an in-session wait auto-starts, a
+    /// restored wait lands and waits for "Make it now", and
+    /// with no wait parked nothing is promised.
+    static func gemmaLandingCaption(action: PendingAction?) -> String {
+        switch action {
+        case .waitAuto:
+            return "Continues in the background if you leave the app. "
+                + "Your song starts automatically when the download finishes."
+        case .awaitUser:
+            return "Continues in the background if you leave the app. "
+                + "When it lands, tap Make it now — a saved request never starts on its own."
+        default:
+            return "Continues in the background if you leave the app."
+        }
     }
 }
 

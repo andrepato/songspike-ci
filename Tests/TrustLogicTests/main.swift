@@ -338,6 +338,129 @@ restartGate.armByUser()
 check(restartGate.mayAutoRestart == true,
       "gate: auto-restart permitted only once the user has acted this session")
 
+// MARK: - Build 15: pending-wait PRESENTATION (single source)
+//
+// Builds 12–14 derived the wait correctly and then let three
+// surfaces compose its words independently: headline keyed on
+// (blocker, phase) in one property, detail keyed on action in
+// another, the banner offering a subset of the actions. André's
+// 2026-12-08 screenshot is the failure: one card, headline "the
+// writing-model download is not running", detail "SongSpike
+// restarted it. Your Rock song starts automatically when it
+// lands", and no Resume anywhere on the launch tab. The
+// presentation is now ONE value (PendingWaitPresentation); the
+// checks below assert the actual rendered headline, detail and
+// action set TOGETHER, per state — including the negatives.
+
+func presentation(
+    _ wait: PendingWait?,
+    styleName: String = "Rock",
+    createReady: Bool = false
+) -> PendingWaitPresentation? {
+    PendingWaitPresentation.make(
+        styleName: styleName, wait: wait, createReady: createReady)
+}
+
+// André's exact state, 2026-12-08: parked Rock intent RESTORED
+// at launch, ACE ready, Gemma dead with no surviving reason.
+let andreState = presentation(wait(chainArmed: false))
+check(andreState?.headline
+        == "Next: a Rock song — but the writing-model download is not running.",
+      "presentation/André: headline names the dead writing-model wait")
+check(andreState?.detail?.contains("restarted") == false,
+      "presentation/André: detail must NOT claim a restart that never happened")
+check(andreState?.detail?.contains("starts automatically") == false,
+      "presentation/André: detail must NOT promise an auto-start the gate forbids")
+check(andreState?.actions == [.resume(.gemma), .cancel],
+      "presentation/André: the action set is Resume (Gemma) + Cancel — on EVERY surface")
+check(andreState?.showsProgress == false,
+      "presentation/André: a dead wait shows no progress bar")
+
+// The same state with an in-process failure reason: the reason
+// is carried, the negatives still hold.
+let andreReason = presentation(wait(gemmaFailure: "Download stalled", chainArmed: false))
+check(andreReason?.detail?.contains("Download stalled") == true
+      && andreReason?.detail?.contains("starts automatically") == false
+      && andreReason?.actions == [.resume(.gemma), .cancel],
+      "presentation/André+reason: reason shown, no automation promised, Resume present")
+
+// In-session dead wait (the user is watching; the app restarts
+// it): the restart is stated as the ongoing act, never as the
+// completed "restarted it" of the Build 14 screenshot.
+let inSessionRestart = presentation(wait())
+check(inSessionRestart?.headline
+        == "Next: a Rock song — but the writing-model download is not running."
+      && inSessionRestart?.detail?.contains("is restarting it") == true
+      && inSessionRestart?.detail?.contains("restarted it") == false
+      && inSessionRestart?.actions == [.cancel],
+      "presentation/in-session restart: present-tense restart, no past-tense claim, Cancel only")
+
+// In flight, asked for in this session: the one state where
+// "starts automatically" is true — and it says so.
+let inFlight = presentation(wait(gemmaActive: true, gemmaFraction: 0.4))
+check(inFlight?.headline
+        == "Next: a Rock song — waiting for the writing model (Gemma) to download."
+      && inFlight?.detail?.contains("starts automatically") == true
+      && inFlight?.showsProgress == true
+      && inFlight?.actions == [.cancel],
+      "presentation/downloading (armed): auto-start promised, progress shown")
+
+// In flight, restored intent: lands and waits for the tap.
+let inFlightRestored = presentation(wait(gemmaActive: true, gemmaFraction: 0.4, chainArmed: false))
+check(inFlightRestored?.detail?.contains("starts automatically") == false
+      && inFlightRestored?.detail?.contains("Make it now") == true
+      && inFlightRestored?.actions == [.cancel],
+      "presentation/downloading (restored): no auto-start promise; Make it now named")
+
+// Verifying is its own presentation: headline says verifying,
+// no progress bar, automation wording follows the action.
+let verifying = presentation(wait(gemmaActive: true, gemmaValidating: true, gemmaFraction: 1))
+check(verifying?.headline
+        == "Next: a Rock song — the writing model is downloaded; its files are being verified."
+      && verifying?.showsProgress == false,
+      "presentation/verifying: verifying headline, no download progress bar")
+
+// ACE-blocked states: the blocker is the music models, in
+// headline and in the Resume's target alike.
+let aceSurfaced = presentation(wait(aceReady: false, autoRestartUsed: true))
+check(aceSurfaced?.headline
+        == "Next: a Rock song — but the music-model download is not running."
+      && aceSurfaced?.actions == [.resume(.aceStep), .cancel]
+      && aceSurfaced?.detail?.contains("starts automatically") == false,
+      "presentation/ACE dead (surfaced): music-model headline, Resume targets ACE, no auto-start")
+let aceDownloading = presentation(wait(aceReady: false, aceActive: true, aceFraction: 0.5))
+check(aceDownloading?.headline
+        == "Next: a Rock song — waiting for the music models to download."
+      && aceDownloading?.showsProgress == true,
+      "presentation/ACE downloading: music-models headline with progress")
+
+// Everything ready: the presentation is the offer itself.
+let ready = presentation(wait(gemmaReady: true), createReady: true)
+check(ready?.actions == [.makeItNow, .cancel]
+      && ready?.detail?.contains("Make it now") == true,
+      "presentation/ready: Make it now + Cancel offered, no wait wording")
+let readyChecking = presentation(nil, createReady: false)
+check(readyChecking?.headline
+        == "Next: a Rock song — everything it needs is downloaded."
+      && readyChecking?.actions == [.cancel],
+      "presentation/ready-but-checking: parked offer stays visible, Cancel only until Make it now is real")
+
+// The Gemma download block's landing caption — the same shared
+// derivation the Create tab renders.
+check(PendingWaitPresentation.gemmaLandingCaption(action: .waitAuto)
+        .contains("starts automatically"),
+      "landing caption/waitAuto: auto-start stated")
+let landingRestored = PendingWaitPresentation.gemmaLandingCaption(action: .awaitUser)
+check(!landingRestored.contains("starts automatically")
+      && landingRestored.contains("Make it now"),
+      "landing caption/awaitUser: no auto-start; Make it now named")
+check(!PendingWaitPresentation.gemmaLandingCaption(action: nil)
+        .contains("automatically"),
+      "landing caption/no intent: nothing about automation is promised")
+check(!PendingWaitPresentation.gemmaLandingCaption(action: .surfaceStalled)
+        .contains("automatically"),
+      "landing caption/stalled: nothing about automation is promised")
+
 if failures > 0 {
     print("\n\(failures) FAILURE(S)")
     exit(1)

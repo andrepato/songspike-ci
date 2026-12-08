@@ -1,14 +1,21 @@
 import SwiftUI
 import UIKit
 
-/// Build 13 (RenderSpike structure): the Create tab — the song
-/// flow only. Section order follows RenderSpike's CreateView:
-/// warnings banner, the create action (with every Build 11/12
-/// state rendered in place), the song being written, live
-/// progress while a run is on, the result, and a Diagnostics
-/// section LAST. All state, logic and copy are Build 12's,
-/// relocated — the raw Stage/Memory readouts that used to sit
-/// in the main flow now live in Diagnostics.
+/// Build 15 (per-screen redesign): the Create tab, organised
+/// around its one job — make a song in one tap, and make a
+/// running song legible. The primary action and the live state
+/// dominate; everything else is subordinate. Rhythm from
+/// RenderSpike's CreateView: warnings → the action section
+/// (which swaps between the idle action, the waiting state,
+/// the running progress and the result) → Diagnostics LAST.
+/// One adaptation, deliberate: RenderSpike's primary input is a
+/// prompt field, because image generation needs text;
+/// SongSpike's only input is the style, so the action opens
+/// the style sheet — the input in its focused form. Inlining
+/// all 15 styles would bury the action and the live state
+/// under a list, fighting this screen's job; the sheet keeps
+/// the screen itself to one action (André's standing rule:
+/// one tap on a style creates the song).
 struct CreateView: View {
     @EnvironmentObject private var viewModel: GenerationViewModel
     @EnvironmentObject private var player: AudioPlayer
@@ -48,9 +55,6 @@ struct CreateView: View {
                             .foregroundStyle(.red)
                             .font(.footnote)
                     }
-                }
-                if viewModel.isCreatingSong, let title = viewModel.creatingTitle {
-                    nowCreatingSection(title: title)
                 }
                 if viewModel.isCreatingSong || viewModel.isGenerating {
                     runningSection
@@ -124,8 +128,14 @@ struct CreateView: View {
             // user's side. Now the button stays, the block reason
             // is written under it in plain language, and every
             // tap's outcome lands in this section.
-            Button("Create a song") {
+            // Build 15: the action in RenderSpike's Generate
+            // idiom — a full-width labelled button with an icon,
+            // the screen's one dominant element while idle.
+            Button {
                 showingStylePicker = true
+            } label: {
+                Label("Create a song", systemImage: "wand.and.stars")
+                    .frame(maxWidth: .infinity)
             }
             .disabled(viewModel.isCreatingSong || viewModel.isGenerating
                 || !viewModel.capability.isSupported)
@@ -156,73 +166,58 @@ struct CreateView: View {
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
-            if viewModel.pendingCreateStyle != nil {
-                // Build 12: the wait is rendered from the DERIVED
-                // state (PendingWaitLogic) — the blocker is named,
-                // its live progress shows here, and "starts
-                // automatically" is said ONLY while a download is
-                // verifiably in flight. Build 11's unconditional
-                // "starts automatically when the downloads finish"
-                // over a dead Gemma wait is the exact screen André
-                // screenshotted on 2026-12-05.
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let headline = viewModel.pendingWaitHeadline {
-                            Text(headline)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                        if let wait = viewModel.pendingWait {
-                            if wait.phase == .downloading, wait.fraction >= 0 {
-                                ProgressView(value: wait.fraction)
-                                Text("\(Int(wait.fraction * 100))% — "
-                                    + "\(Format.bytes(wait.bytesDownloaded)) of \(Format.bytes(wait.bytesTotal))"
-                                    + (wait.liveBytesPerSecond > 0
-                                        ? " · \(SourceRaceResult.formatSpeed(wait.liveBytesPerSecond))"
-                                        : ""))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else if wait.phase == .verifying {
-                                Text("Checking the downloaded files — "
-                                    + "your song starts when the check passes.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        if let detail = viewModel.pendingWaitDetail {
-                            Text(detail)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                        if let wait = viewModel.pendingWait,
-                           wait.action == .surfaceStalled {
-                            // Build 14: a surfaced (dead) wait gets
-                            // its Resume right here — a restored
-                            // intent's download no longer restarts
-                            // itself at launch, so the restart is
-                            // the user's tap, named for the blocker
-                            // the wait is actually on.
-                            Button(wait.blocker == .gemma
-                                    ? "Resume writing-model download"
-                                    : "Resume music-model download") {
-                                if wait.blocker == .gemma {
-                                    viewModel.resumeGemmaDownload()
-                                } else {
-                                    viewModel.downloadModels()
-                                }
-                            }
+            if let presentation = viewModel.pendingPresentation {
+                // Build 15: the wait renders the ONE shared
+                // presentation (PendingWaitPresentation) — the
+                // same headline, detail and COMPLETE action set
+                // the Models/Songs banner shows. Builds 12–14
+                // composed this block locally: headline from one
+                // property, detail from another, the Resume
+                // bolted on for one action case — and the banner
+                // elsewhere showed a subset. The live progress
+                // figures below are the wait's own numbers (data,
+                // not copy), shown when the presentation says the
+                // blocker is mid-transfer.
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(presentation.headline)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    if presentation.showsProgress, let wait = viewModel.pendingWait,
+                       wait.fraction >= 0 {
+                        ProgressView(value: wait.fraction)
+                        Text("\(Int(wait.fraction * 100))% — "
+                            + "\(Format.bytes(wait.bytesDownloaded)) of \(Format.bytes(wait.bytesTotal))"
+                            + (wait.liveBytesPerSecond > 0
+                                ? " · \(SourceRaceResult.formatSpeed(wait.liveBytesPerSecond))"
+                                : ""))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if viewModel.pendingWait?.phase == .verifying {
+                        // Phase label only — what happens when
+                        // the check passes is the presentation
+                        // detail's to say (an in-session wait
+                        // starts; a restored one offers "Make it
+                        // now"). Build 15 removed this line's old
+                        // "your song starts when the check passes"
+                        // promise, which was false for a restored
+                        // intent.
+                        Text("Checking the downloaded files…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let detail = presentation.detail {
+                        Text(detail)
                             .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 16) {
+                        ForEach(presentation.actions, id: \.self) { action in
+                            Button(action.title) {
+                                viewModel.performPendingAction(action)
+                            }
+                            .font(action == .makeItNow ? .footnote.bold() : .footnote)
                         }
-                    }
-                    Spacer()
-                    Button("Cancel") {
-                        viewModel.cancelPendingCreate()
-                    }
-                    .font(.footnote)
-                }
-                if viewModel.pendingCreateReady {
-                    Button("Make it now") {
-                        viewModel.continuePendingCreate()
+                        Spacer()
                     }
                 }
             }
@@ -267,15 +262,13 @@ struct CreateView: View {
                         verifyingFileName: viewModel.gemmaSnapshot.verifyingFileName,
                         verifyingFraction: viewModel.gemmaSnapshot.verifyingFraction,
                         verifyingElapsedSeconds: viewModel.gemmaSnapshot.verifyingElapsedSeconds)
-                    // Build 14: what happens when this download
-                    // lands is stated from the wait's DERIVED
-                    // action, never unconditionally — the
-                    // auto-start sentence is true only for a
-                    // wait the user created in this session
-                    // (.waitAuto); a restored intent lands and
-                    // waits for "Make it now" (.awaitUser); with
-                    // no intent parked, nothing is promised.
-                    Text(gemmaLandingCaption)
+                    // Build 15: what happens when this download
+                    // lands is the shared derivation's sentence
+                    // (PendingWaitPresentation.gemmaLandingCaption)
+                    // — the same function the host tests assert;
+                    // this view composes nothing of its own here.
+                    Text(PendingWaitPresentation.gemmaLandingCaption(
+                        action: viewModel.pendingWait?.action))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -285,22 +278,6 @@ struct CreateView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-        }
-    }
-
-    /// Build 14: the Gemma download block's landing caption,
-    /// derived from the pending wait's action (see the call
-    /// site). The three truths, kept separate.
-    private var gemmaLandingCaption: String {
-        switch viewModel.pendingWait?.action {
-        case .waitAuto:
-            return "Continues in the background if you leave the app. "
-                + "Your song starts automatically when the download finishes."
-        case .awaitUser:
-            return "Continues in the background if you leave the app. "
-                + "When it lands, tap Make it now — a saved request never starts on its own."
-        default:
-            return "Continues in the background if you leave the app."
         }
     }
 
@@ -352,26 +329,19 @@ struct CreateView: View {
         .presentationDetents([.medium, .large])
     }
 
-    /// Build 10 (engagement): while ACE-Step performs, the written
-    /// song is on screen — title + full lyrics, display only.
-    private func nowCreatingSection(title: String) -> some View {
-        Section("Now creating") {
-            Text("\u{201C}\(title)\u{201D}")
-                .font(.headline)
-            if let lyrics = viewModel.creatingLyrics {
-                Text(lyrics)
-                    .font(.body.monospaced())
-                    .textSelection(.enabled)
-            }
-        }
-    }
-
     // MARK: - Running
 
-    /// Build 13: live progress in RenderSpike's running-section
-    /// idiom — the stage name, its progress bar, a ticking elapsed
-    /// label, and Cancel. (Build 12's raw memory readouts moved
-    /// to Diagnostics, below.)
+    /// Build 15: the running state as ONE section, in
+    /// RenderSpike's running idiom — stage + progress bar +
+    /// ticking elapsed across the top, then the run's "preview":
+    /// where RenderSpike shows the image forming, SongSpike
+    /// shows the song itself — its title and full lyrics the
+    /// moment Gemma's writing lands, while ACE-Step performs
+    /// (Build 10 engagement). Builds 13/14 split this across two
+    /// sections ("Now creating" + the progress section); the
+    /// screen's job — a running song made legible: what stage,
+    /// how long, what are the words — is one read, so it is one
+    /// section. Cancel closes it.
     private var runningSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
@@ -385,6 +355,16 @@ struct CreateView: View {
                 }
                 if let fraction = viewModel.stageFraction {
                     ProgressView(value: fraction)
+                }
+                if let title = viewModel.creatingTitle {
+                    Text("\u{201C}\(title)\u{201D}")
+                        .font(.headline)
+                        .padding(.top, 4)
+                }
+                if let lyrics = viewModel.creatingLyrics {
+                    Text(lyrics)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
                 }
                 Button("Cancel", role: .destructive) {
                     viewModel.cancelGeneration()

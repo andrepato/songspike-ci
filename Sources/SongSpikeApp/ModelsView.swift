@@ -1,49 +1,59 @@
 import SwiftUI
 
-/// Build 13 (RenderSpike structure): the Models tab — everything
-/// model-related in its own NavigationStack + Form: the Build 12
-/// first-launch honesty section (it gates downloads, so it lives
-/// here; Create still refuses before acknowledgement), the
-/// capability verdict, bundle status with the detailed download
-/// view, the writing model's own state line, and the download
-/// source picker. All state and copy are Build 12's, relocated.
+/// Build 15 (per-screen redesign): the Models tab, organised
+/// around its one job — "are my models ready, and if not,
+/// what's happening?" — in the order a user thinks about it:
+/// status first, the two model entries with their states and
+/// in-progress detail second, the one setting (download
+/// source) last. Design language from RenderSpike's ModelsView:
+/// a List of entries, one Section per model with the entry's
+/// name as the header and a plain-language blurb as the footer;
+/// inside an entry, a status line in RenderSpike's idiom (green
+/// "Ready" with a filled check, blue in-progress, red failure),
+/// per-file progress while work runs, and Label buttons for the
+/// entry's actions. The writing model (Gemma) is a first-class
+/// entry here — Builds 12–14 kept it as a footnote line under
+/// the music bundles, where it could contradict the parked-song
+/// message above it (André's 2026-12-08 screenshot); its state
+/// text now defers to the ONE shared pending-wait presentation
+/// (PendingWaitPresentation) whenever a parked song is waiting
+/// on it.
 struct ModelsView: View {
     @EnvironmentObject private var viewModel: GenerationViewModel
 
     var body: some View {
         NavigationStack {
-            Form {
+            List {
                 Section {
                     WarningsBanner()
-                }
-                Section {
                     // Build 14: an in-progress run / parked
-                    // intent is visible HERE too — this tab no
-                    // longer shows a bare "Bundles ready" while
+                    // intent is visible HERE too — this tab
+                    // never shows a bare "Bundles ready" while
                     // a song is being made (crash review #1).
+                    // Build 15: the banner renders the shared
+                    // presentation, actions included.
                     RunStatusBanner()
+                    if PreflightWarnings.freeDiskBytes() >= 0 {
+                        HStack {
+                            Label("Free storage", systemImage: "internaldrive")
+                            Spacer()
+                            Text(Format.bytes(PreflightWarnings.freeDiskBytes()))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if viewModel.needsSetupIntro {
                     setupIntroSection
                 }
-                modelsSection
-                Section("Download source") {
-                    // Build 10: fastest-source racing — Auto
-                    // measures both sources on this device and
-                    // downloads from the winner; or pin a source.
-                    // Applies to the next file downloaded.
-                    Picker("Download source", selection: $viewModel.sourcePreference) {
-                        ForEach(DownloadSourcePreference.allCases, id: \.self) { preference in
-                            Text(preference.label).tag(preference)
-                        }
-                    }
-                }
+                musicModelsSection
+                writingModelSection
+                sourceSection
             }
             .navigationTitle("Models")
         }
     }
 
-    // MARK: - Sections
+    // MARK: - Setup intro
 
     /// Build 12 (P1 first-launch honesty): ONE screen, before any
     /// download, stating what the app needs — sizes, minutes per
@@ -52,8 +62,10 @@ struct ModelsView: View {
     /// No surprise walls after commitment (review O7). On a
     /// capability-unsupported device the refusal stands here
     /// instead of a download offer (Build 11 gate, coordinated).
+    /// It sits above the entries because for a fresh install it
+    /// IS the answer to this screen's question.
     private var setupIntroSection: some View {
-        Section("Before the first song") {
+        Section {
             Text("SongSpike writes and performs songs entirely on this device — "
                 + "nothing is uploaded, and after setup everything works offline.")
                 .font(.footnote)
@@ -75,113 +87,182 @@ struct ModelsView: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
             } else {
-                Button("Download the music models") {
+                Button {
                     viewModel.acknowledgeSetupAndDownload()
+                } label: {
+                    Label("Download the music models", systemImage: "arrow.down.circle")
                 }
             }
+        } header: {
+            Text("Before the first song")
         }
     }
 
-    private var modelsSection: some View {
-        Section("Model bundles") {
+    // MARK: - Music models entry
+
+    /// The ACE-Step bundle as a model entry: status line first,
+    /// then the entry's action or its in-progress detail.
+    private var musicModelsSection: some View {
+        Section {
             if let corrupt = viewModel.corruptFileName {
                 // Build 4: a corrupt model file is named, with a
                 // one-file repair — never a cryptic load error.
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("A model file looks corrupted: \(corrupt)")
-                        .font(.headline)
-                    Text("Tap Repair to re-download just that file.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button("Repair") {
-                        viewModel.repairCorruptFile()
-                    }
+                Text("A model file looks corrupted: \(corrupt)")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                Text("Repair re-downloads just that file.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button {
+                    viewModel.repairCorruptFile()
+                } label: {
+                    Label("Repair", systemImage: "wrench.and.screwdriver")
                 }
             } else if viewModel.modelsReady {
-                // Build 12 (P1 verification-state fix): "ready"
-                // and "verifying" are different truths — while the
-                // launch/repair scan is checking the ready files,
-                // the label says so instead of a bare ready.
-                Label(viewModel.downloadSnapshot.isValidating
-                        ? "Bundles ready (\(viewModel.tier.rawValue) tier) — verifying files…"
-                        : "Bundles ready (\(viewModel.tier.rawValue) tier)",
-                      systemImage: "checkmark.circle")
+                // RenderSpike's ready idiom: green filled check.
+                // Build 12 (P1): "ready" and "verifying" are
+                // different truths — while the launch/repair
+                // scan is checking the ready files, a second
+                // line says so instead of a bare ready.
+                Label("Ready (\(viewModel.tier.rawValue) tier)",
+                      systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                if viewModel.downloadSnapshot.isValidating {
+                    Text("Verifying files — checking the downloaded files' integrity…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } else if viewModel.showDownloadProgress {
                 downloadProgress
             } else if !viewModel.capability.isSupported {
                 // Build 11 (P0.4): on a device that cannot run
                 // generation there is no Download button to tap
-                // into a dead end — the refusal stands here instead.
+                // into a dead end — the refusal stands here.
                 Text(viewModel.capabilityMessage)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
-                Button("Download model bundles (≈ 8 GB)") {
+                Button {
                     viewModel.downloadModels()
+                } label: {
+                    Label("Download (≈ 8 GB)", systemImage: "arrow.down.circle")
                 }
             }
-            // Build 12: the writing model gets its OWN line here
-            // — Build 11's section spoke only for ACE-Step, so
-            // "Bundles ready" could stand on screen while the
-            // missing piece was Gemma and nothing anywhere said
-            // so (André's 2026-12-05 screenshot).
-            gemmaStateRow
-            // Build 10: the tier picker left the UI with the other
-            // manual controls (André: "delete the other stuff in
-            // the UI") — the tier stays an internal engine default
-            // in code; all feedback below stays detailed.
+        } header: {
+            Text("Music models")
+        } footer: {
+            Text("The ACE-Step music models — planner, text encoder and sound decoder. SongSpike performs every song with these, entirely on this device; each file is hash-verified before it is used.")
         }
     }
 
-    /// Build 12: the writing model's state, always visible in the
-    /// model section — ready, in flight (with progress), stopped
-    /// (with the reason and a Resume), or not yet downloaded.
-    @ViewBuilder
-    private var gemmaStateRow: some View {
-        if viewModel.gemmaReady {
-            Label("Writing model ready (Gemma)", systemImage: "checkmark.circle")
-                .font(.footnote)
-        } else if viewModel.gemmaSnapshot.isActive {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(viewModel.gemmaSnapshot.status == .validating
-                        ? "Writing model (Gemma): verifying…"
-                        : "Writing model (Gemma): downloading…")
-                    .font(.footnote)
-                ProgressView(value: viewModel.gemmaSnapshot.overallFraction)
-                Text("\(Int(viewModel.gemmaSnapshot.overallFraction * 100))% — "
-                    + "\(Format.bytes(viewModel.gemmaSnapshot.bytesDownloaded)) of \(Format.bytes(viewModel.gemmaSnapshot.bytesTotal))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        } else if case .failed(let message) = viewModel.gemmaSnapshot.status {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Writing model download stopped: \(message)")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Button("Resume writing-model download") {
-                    viewModel.resumeGemmaDownload()
+    // MARK: - Writing model entry
+
+    /// Build 15: Gemma as a first-class model entry, with the
+    /// same status idiom as the music models. When a parked
+    /// song is waiting on THIS entry, the entry's words are the
+    /// shared presentation's (the banner at the top of this
+    /// screen carries the same value, actions included) — the
+    /// entry never composes a competing account of the wait.
+    private var writingModelSection: some View {
+        Section {
+            if viewModel.gemmaReady {
+                Label("Ready", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else if viewModel.gemmaSnapshot.isActive {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(viewModel.gemmaSnapshot.status == .validating
+                            ? "Verifying" : "Downloading")
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                    ProgressView(value: viewModel.gemmaSnapshot.overallFraction)
+                    Text("\(Int(viewModel.gemmaSnapshot.overallFraction * 100))% — "
+                        + "\(Format.bytes(viewModel.gemmaSnapshot.bytesDownloaded)) of \(Format.bytes(viewModel.gemmaSnapshot.bytesTotal))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .font(.footnote)
+            } else if case .failed(let message) = viewModel.gemmaSnapshot.status {
+                Text("Download stopped: \(message)")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                if viewModel.pendingWait?.blocker != .gemma {
+                    // No parked song is waiting on this entry, so
+                    // the entry carries its own Resume. When one
+                    // IS waiting, the shared presentation in the
+                    // banner above owns the action set — one
+                    // Resume per state per screen, never two.
+                    Button {
+                        viewModel.resumeGemmaDownload()
+                    } label: {
+                        Label("Resume download", systemImage: "arrow.clockwise")
+                    }
+                }
+            } else if case .insufficientSpace = viewModel.gemmaSnapshot.status {
+                Text("Not enough free space to download it — free up space, then tap Create a song to try again.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Not downloaded yet (≈ 0.8 GB)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                if let presentation = viewModel.pendingPresentation,
+                   viewModel.pendingWait?.blocker == .gemma,
+                   let detail = presentation.detail {
+                    // A parked song is waiting on this download:
+                    // the entry says what the shared presentation
+                    // says — nothing of its own.
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if viewModel.pendingCreateStyle != nil {
+                    Text("It downloads when your song is made — the music models come first.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("It downloads when you first tap Create a song.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-        } else if case .insufficientSpace = viewModel.gemmaSnapshot.status {
-            Text("Writing model (Gemma): not enough free space to download it.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        } else {
-            Text("Writing model (Gemma): not downloaded yet (≈ 0.8 GB) — "
-                + "it downloads when you first tap Create a song.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+        } header: {
+            Text("Writing model")
+        } footer: {
+            Text("Gemma writes each song's title and lyrics on this device, then unloads before the music models perform it — the two are never in memory at once.")
         }
     }
 
-    /// Live download feedback: which bundle and file are downloading,
-    /// per-file and overall progress, bytes downloaded of total, the
-    /// file count, and the device's free space. The headline follows
-    /// the snapshot's truthful status (Build 3): it says "Downloading"
-    /// only while a transfer is actually running — a stopped run shows
-    /// paused / failed / not-enough-space with its reason and a Resume
-    /// or Check-again button, never both states at once.
+    // MARK: - Download source (the screen's one setting, last)
+
+    /// Build 10: fastest-source racing — Auto measures both
+    /// sources on this device and downloads from the winner; or
+    /// pin a source. Applies to the next file downloaded.
+    /// RenderSpike puts this in Models as a segmented picker
+    /// with the explanation in the section footer; Build 15
+    /// follows that (Builds 12–14 used a menu picker row).
+    private var sourceSection: some View {
+        Section {
+            Picker("Download source", selection: $viewModel.sourcePreference) {
+                ForEach(DownloadSourcePreference.allCases, id: \.self) { preference in
+                    Text(preference.label).tag(preference)
+                }
+            }
+            .pickerStyle(.segmented)
+        } header: {
+            Text("Download source")
+        } footer: {
+            Text("Auto measures huggingface.co against its mirror hf-mirror.com when a download starts and uses the faster one on this network. A pinned source applies from the next file; a download already running keeps its source. Every file is hash-verified after download, whichever source it came from.")
+        }
+    }
+
+    // MARK: - Music-model download detail
+
+    /// Live download feedback for the music models, presented
+    /// the way RenderSpike presents an active download: a status
+    /// headline that follows the snapshot's truth (downloading
+    /// only while a transfer runs — a stopped run shows paused /
+    /// failed / not-enough-space with its reason and a Resume,
+    /// never two states at once), then progress, then the
+    /// per-file detail block (live speed + ETA, both probe
+    /// speeds, the file being verified, one row per file).
     private var downloadProgress: some View {
         let snapshot = viewModel.downloadSnapshot
         return VStack(alignment: .leading, spacing: 6) {

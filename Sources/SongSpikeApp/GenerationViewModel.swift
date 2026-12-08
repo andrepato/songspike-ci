@@ -235,57 +235,24 @@ final class GenerationViewModel: ObservableObject {
             gemmaActive: gemmaSnapshot.isActive)
     }
 
-    /// Build 12: the pending intent's headline — names the
-    /// blocker and only promises automation while automation is
-    /// verifiably in flight (PendingWait.autoStartIsTruthful).
-    var pendingWaitHeadline: String? {
-        guard let style = pendingCreateStyle, let wait = pendingWait else { return nil }
-        switch (wait.blocker, wait.phase) {
-        case (.aceStep, .downloading):
-            return "Next: a \(style.name) song — waiting for the music models to download."
-        case (.aceStep, .verifying):
-            return "Next: a \(style.name) song — the music models are downloaded; their files are being verified."
-        case (.gemma, .downloading):
-            return "Next: a \(style.name) song — waiting for the writing model (Gemma) to download."
-        case (.gemma, .verifying):
-            return "Next: a \(style.name) song — the writing model is downloaded; its files are being verified."
-        case (.aceStep, .stalled(_)):
-            return "Next: a \(style.name) song — but the music-model download is not running."
-        case (.gemma, .stalled(_)):
-            return "Next: a \(style.name) song — but the writing-model download is not running."
-        }
-    }
-
-    /// Build 12: the pending intent's second line — what happens
-    /// next, truthfully: auto-start only while a download is
-    /// verifiably in flight; otherwise the restart the app just
-    /// performed, or the plain fact that it stopped and how to
-    /// resume it.
-    var pendingWaitDetail: String? {
-        guard let style = pendingCreateStyle, let wait = pendingWait else { return nil }
-        switch wait.action {
-        case .waitAuto:
-            return "It starts automatically when that finishes — no need to tap again."
-        case .awaitUser:
-            // Build 14: the intent was restored at launch. The
-            // download landing starts nothing by itself — the
-            // song is the user's to start, with one tap.
-            return "This request was saved before SongSpike was last closed, "
-                + "so nothing starts on its own. When this finishes, "
-                + "tap \u{201C}Make it now\u{201D} and your \(style.name) song starts."
-        case .restartGemma:
-            return "That download had stopped, so SongSpike restarted it. "
-                + "Your \(style.name) song starts automatically when it lands."
-        case .restartACE:
-            return "That download had stopped, so SongSpike restarted it. "
-                + "Your \(style.name) song starts automatically when it lands."
-        case .surfaceStalled:
-            if case .stalled(let reason) = wait.phase, let reason {
-                return "It stopped: \(reason)"
-            }
-            return "It stopped and did not restart on its own. "
-                + "Tap Create a song to try again, or Cancel to drop the request."
-        }
+    /// Build 15: the pending intent's ONE presentation —
+    /// headline, detail and the complete action set, computed
+    /// once from the derived wait (PendingWaitPresentation in
+    /// TrustLogic.swift, string-tested on the host). Builds
+    /// 12–14 kept the headline and the detail as two separate
+    /// computed properties keyed on different slices of the
+    /// wait (phase vs action), and the banner rendered its own
+    /// subset of the actions — André's 2026-12-08 screenshot
+    /// showed the result: one card saying the download "is not
+    /// running" and "SongSpike restarted it… starts
+    /// automatically" at the same time, with no Resume. Every
+    /// surface now renders this single value.
+    var pendingPresentation: PendingWaitPresentation? {
+        guard let style = pendingCreateStyle else { return nil }
+        return PendingWaitPresentation.make(
+            styleName: style.name,
+            wait: pendingWait,
+            createReady: pendingCreateReady)
     }
 
     /// A restored/pending intent whose downloads are all ready:
@@ -371,6 +338,23 @@ final class GenerationViewModel: ObservableObject {
             downloadModels()
         case .waitAuto, .awaitUser, .surfaceStalled:
             break
+        }
+    }
+
+    /// Build 15: perform one action of the shared pending-wait
+    /// presentation — the single dispatch every surface's
+    /// buttons call, so a Resume in the banner and a Resume in
+    /// the Create block are the same act by construction.
+    func performPendingAction(_ action: PendingWaitAction) {
+        switch action {
+        case .resume(.gemma):
+            resumeGemmaDownload()
+        case .resume(.aceStep):
+            downloadModels()
+        case .makeItNow:
+            continuePendingCreate()
+        case .cancel:
+            cancelPendingCreate()
         }
     }
 

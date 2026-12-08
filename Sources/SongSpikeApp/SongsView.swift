@@ -1,10 +1,22 @@
 import SwiftUI
 
-/// Build 13 (RenderSpike structure): the Songs tab — My Songs as
-/// its own tab, RenderSpike's Gallery analog. Build 12 behaviour
-/// relocated unchanged: every created song, newest first, tap to
-/// play; per-song share; swipe rename / delete; the storage
-/// total in the footer.
+/// Build 15 (per-screen redesign): the Songs tab, organised
+/// around its one job — a library: find a song, play it, share
+/// it. Newest first (the view model's order), actions on the
+/// item, nothing else competing: the run banner appears only
+/// while a run or a parked request actually exists, and the
+/// storage total sits in the footer where library metadata
+/// belongs. Presentation adapted from RenderSpike's
+/// GalleryView — its list-to-detail shape (tap an item for its
+/// detail screen with metadata rows and Share / Delete) — with
+/// one deliberate adaptation: RenderSpike's grid of artwork
+/// thumbnails becomes rows, because songs have no artwork and
+/// a grid of identical tiles would hide the titles the user is
+/// scanning for; and Play lives on the row itself, because
+/// "play it" is this screen's primary act, not a detail-screen
+/// errand. Rename stays a swipe action (Build 12), Delete a
+/// swipe action and a detail-screen button with confirmation
+/// (RenderSpike's detail idiom).
 struct SongsView: View {
     @EnvironmentObject private var viewModel: GenerationViewModel
     @EnvironmentObject private var player: AudioPlayer
@@ -30,34 +42,16 @@ struct SongsView: View {
                         }
                     }
                 } else {
-                    Form {
+                    List {
                         Section {
                             RunStatusBanner()
                         }
                         Section {
                             ForEach(viewModel.createdSongs) { song in
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(song.displayTitle)
-                                            .lineLimit(1)
-                                        if let style = song.styleName {
-                                            Text(style)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    ShareLink(item: song.url) {
-                                        Image(systemName: "square.and.arrow.up")
-                                    }
-                                    Button(player.loadedURL == song.url && player.isPlaying ? "Pause" : "Play") {
-                                        if player.loadedURL == song.url {
-                                            player.togglePlayPause()
-                                        } else {
-                                            player.load(url: song.url)
-                                            player.togglePlayPause()
-                                        }
-                                    }
+                                NavigationLink {
+                                    SongDetailView(song: song)
+                                } label: {
+                                    songRow(song)
                                 }
                                 .swipeActions(edge: .trailing) {
                                     Button("Delete", role: .destructive) {
@@ -92,5 +86,112 @@ struct SongsView: View {
                 Button("Cancel", role: .cancel) { renamingSong = nil }
             }
         }
+    }
+
+    /// One library row (RenderSpike's FileRow shape): the title
+    /// the user scans for, a caption line with style and date,
+    /// and Play on the row. Share / rename / delete live on the
+    /// detail screen and the swipe actions.
+    private func songRow(_ song: GenerationViewModel.CreatedSong) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.displayTitle)
+                    .lineLimit(1)
+                Text(caption(for: song))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button {
+                if player.loadedURL == song.url {
+                    player.togglePlayPause()
+                } else {
+                    player.load(url: song.url)
+                    player.togglePlayPause()
+                }
+            } label: {
+                Image(systemName: player.loadedURL == song.url && player.isPlaying
+                        ? "pause.circle.fill" : "play.circle.fill")
+                    .font(.title3)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func caption(for song: GenerationViewModel.CreatedSong) -> String {
+        var parts: [String] = []
+        if let style = song.styleName { parts.append(style) }
+        parts.append(song.createdAt.formatted(date: .abbreviated, time: .shortened))
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Build 15: one song's detail screen — RenderSpike's
+/// GalleryDetailView shape adapted to audio: the player where
+/// the artwork would be, metadata rows (label column + value,
+/// text-selectable), then Share and Delete. Duration is not a
+/// row: the creation sidecar does not record it, and this
+/// screen shows only what the library actually knows.
+private struct SongDetailView: View {
+    @EnvironmentObject private var viewModel: GenerationViewModel
+    @EnvironmentObject private var player: AudioPlayer
+    @Environment(\.dismiss) private var dismiss
+    let song: GenerationViewModel.CreatedSong
+    @State private var showDeleteConfirm = false
+
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    if player.loadedURL == song.url {
+                        player.togglePlayPause()
+                    } else {
+                        player.load(url: song.url)
+                        player.togglePlayPause()
+                    }
+                } label: {
+                    Label(player.loadedURL == song.url && player.isPlaying ? "Pause" : "Play",
+                          systemImage: player.loadedURL == song.url && player.isPlaying
+                            ? "pause.fill" : "play.fill")
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            Section {
+                meta("Title", song.displayTitle)
+                if let style = song.styleName { meta("Style", style) }
+                meta("Created", song.createdAt.formatted(date: .abbreviated, time: .standard))
+                meta("File", song.url.lastPathComponent)
+            }
+            Section {
+                ShareLink(item: song.url) {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+        }
+        .navigationTitle(song.displayTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Delete this song?", isPresented: $showDeleteConfirm) {
+            Button("Delete", role: .destructive) {
+                if player.loadedURL == song.url { player.stop() }
+                viewModel.deleteSong(song)
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func meta(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(label).foregroundStyle(.secondary).frame(width: 76, alignment: .leading)
+            Text(value).textSelection(.enabled)
+        }
+        .font(.footnote)
     }
 }

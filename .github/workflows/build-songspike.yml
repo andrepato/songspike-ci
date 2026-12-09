@@ -105,7 +105,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SongSpike-app-unsigned
-          path:
-            - SongSpike.app
-            - SongSpike.app.dSYM
+          path: |
+            SongSpike.app
+            SongSpike.app.dSYM
           retention-days: 30

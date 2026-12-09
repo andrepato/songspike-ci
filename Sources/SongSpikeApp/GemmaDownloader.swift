@@ -428,8 +428,9 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
 
     /// Starts (or resumes) the Gemma download. Safe to call while a
     /// run is active — it just re-emits the snapshot.
-    /// `userInitiated` distinguishes a Create tap (submits the
-    /// visible continued-processing task) from restore()'s
+    /// `userInitiated` distinguishes a user's own tap in the
+    /// Models tab (Build 16: the only user-facing start; submits
+    /// the visible continued-processing task) from restore()'s
     /// auto-resume (never submits — no user action).
     func start(userInitiated: Bool = true) {
         let session = ensureSession()
@@ -909,8 +910,8 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             lock.unlock()
             finishRun(success: false,
                       message: "The copy of \(fileName) failed its integrity check twice and was discarded. "
-                        + "The download source may be serving a bad copy — tap Create a song to try again, "
-                        + "or switch the download source in the Model bundles section.")
+                        + "The download source may be serving a bad copy — tap Resume in the Models tab to try again, "
+                        + "or switch the download source there.")
             inFlight?.cancel()
             return
         }
@@ -920,7 +921,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             advance(session: session)
         } else if !ok && !isRunning {
             finishRun(success: false,
-                      message: "The copy of \(fileName) failed its integrity check and was discarded. Tap Create a song to download it again.")
+                      message: "The copy of \(fileName) failed its integrity check and was discarded. Tap Resume in the Models tab to download it again.")
         }
     }
 

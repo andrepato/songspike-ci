@@ -10,8 +10,10 @@ import SwiftUI
 /// name as the header and a plain-language blurb as the footer;
 /// inside an entry, a status line in RenderSpike's idiom (green
 /// "Ready" with a filled check, blue in-progress, red failure),
-/// per-file progress while work runs, and Label buttons for the
-/// entry's actions. The writing model (Gemma) is a first-class
+/// summary progress while work runs (Build 16: current file +
+/// phase, overall percent, speed/ETA — the per-file list is
+/// behind a "File details" disclosure), and Label buttons for
+/// the entry's actions. The writing model (Gemma) is a first-class
 /// entry here — Builds 12–14 kept it as a footnote line under
 /// the music bundles, where it could contradict the parked-song
 /// message above it (André's 2026-12-08 screenshot); its state
@@ -20,6 +22,26 @@ import SwiftUI
 /// on it.
 struct ModelsView: View {
     @EnvironmentObject private var viewModel: GenerationViewModel
+
+    /// Build 16: the writing-model download's summary — the one
+    /// file being processed + its phase, derived from the
+    /// snapshot's per-file rows (DownloadSummary in
+    /// TrustLogic.swift, host-tested).
+    private var gemmaSummary: DownloadSummary {
+        DownloadSummary.derive(
+            rows: viewModel.gemmaSnapshot.fileRows.map { ($0.name, $0.state) },
+            verifyingFileName: viewModel.gemmaSnapshot.verifyingFileName,
+            activeFileName: viewModel.gemmaSnapshot.fileName)
+    }
+
+    /// Build 16: the music-model download's summary, same
+    /// derivation over the bundle snapshot's rows.
+    private var aceSummary: DownloadSummary {
+        DownloadSummary.derive(
+            rows: viewModel.downloadSnapshot.fileRows.map { ($0.name, $0.state) },
+            verifyingFileName: viewModel.downloadSnapshot.verifyingFileName,
+            activeFileName: viewModel.downloadSnapshot.fileName)
+    }
 
     var body: some View {
         NavigationStack {
@@ -76,7 +98,7 @@ struct ModelsView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Text("• Writing model (Gemma): a further download of about 0.8 GB, "
-                + "taken when you first tap Create a song.")
+                + "also from this screen — it is part of setup too, and Create never starts it.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Text("• Each song then takes a few minutes to make, with the app open.")
@@ -174,11 +196,44 @@ struct ModelsView: View {
                             ? "Verifying" : "Downloading")
                         .font(.caption)
                         .foregroundStyle(.blue)
+                    // Build 16: summary level only — the file
+                    // being processed right now, and what is
+                    // being done to it (DownloadSummary, derived
+                    // from the snapshot's rows). The per-file
+                    // list lives in the disclosure below.
+                    if let current = gemmaSummary.currentFileName {
+                        Text("\(gemmaSummary.phase == .verifying ? "Verifying" : "Downloading"): \(current)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     ProgressView(value: viewModel.gemmaSnapshot.overallFraction)
                     Text("\(Int(viewModel.gemmaSnapshot.overallFraction * 100))% — "
                         + "\(Format.bytes(viewModel.gemmaSnapshot.bytesDownloaded)) of \(Format.bytes(viewModel.gemmaSnapshot.bytesTotal))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if viewModel.gemmaSnapshot.liveBytesPerSecond > 0 {
+                        Text("Speed: \(SourceRaceResult.formatSpeed(viewModel.gemmaSnapshot.liveBytesPerSecond))"
+                            + (viewModel.gemmaSnapshot.etaSeconds > 0
+                                ? " — about \(Format.duration(viewModel.gemmaSnapshot.etaSeconds)) left" : ""))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    DisclosureGroup("File details") {
+                        DownloadDetailBlock(
+                            rows: viewModel.gemmaSnapshot.fileRows.map {
+                                (name: $0.name, label: $0.label, size: $0.sizeBytes,
+                                 bytes: $0.bytesDownloaded, state: $0.state)
+                            },
+                            liveBytesPerSecond: viewModel.gemmaSnapshot.liveBytesPerSecond,
+                            etaSeconds: viewModel.gemmaSnapshot.etaSeconds,
+                            probeSpeedHF: viewModel.gemmaSnapshot.probeSpeedHF,
+                            probeSpeedMirror: viewModel.gemmaSnapshot.probeSpeedMirror,
+                            verifyingFileName: viewModel.gemmaSnapshot.verifyingFileName,
+                            verifyingFraction: viewModel.gemmaSnapshot.verifyingFraction,
+                            verifyingElapsedSeconds: viewModel.gemmaSnapshot.verifyingElapsedSeconds)
+                    }
+                    .font(.caption)
                 }
             } else if case .failed(let message) = viewModel.gemmaSnapshot.status {
                 Text("Download stopped: \(message)")
@@ -197,13 +252,43 @@ struct ModelsView: View {
                     }
                 }
             } else if case .insufficientSpace = viewModel.gemmaSnapshot.status {
-                Text("Not enough free space to download it — free up space, then tap Create a song to try again.")
+                Text("Not enough free space to download it — free up space, then tap Download to try again.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-            } else {
+                Button {
+                    viewModel.downloadGemma()
+                } label: {
+                    Label("Check again & download", systemImage: "arrow.clockwise")
+                }
+            } else if viewModel.needsSetupIntro {
+                // Build 16: before the setup acknowledgement the
+                // entry offers no download — the intro above is
+                // where setup starts (its acknowledgement gates
+                // BOTH downloads now).
                 Text("Not downloaded yet (≈ 0.8 GB)")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                Text("Downloads start from \u{201C}Before the first song\u{201D} above — the writing model is part of setup.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if !viewModel.capability.isSupported {
+                Text(viewModel.capabilityMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                // Build 16: the writing model's own Download —
+                // the download lives HERE, in Models, as part of
+                // setup (André, 2026-12-09). Builds ≤ 15 had no
+                // button: the only start was a side effect of the
+                // first Create tap.
+                Text("Not downloaded yet (≈ 0.8 GB)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button {
+                    viewModel.downloadGemma()
+                } label: {
+                    Label("Download (≈ 0.8 GB)", systemImage: "arrow.down.circle")
+                }
                 if let presentation = viewModel.pendingPresentation,
                    viewModel.pendingWait?.blocker == .gemma,
                    let detail = presentation.detail {
@@ -211,14 +296,6 @@ struct ModelsView: View {
                     // the entry says what the shared presentation
                     // says — nothing of its own.
                     Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if viewModel.pendingCreateStyle != nil {
-                    Text("It downloads when your song is made — the music models come first.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("It downloads when you first tap Create a song.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -260,9 +337,9 @@ struct ModelsView: View {
     /// headline that follows the snapshot's truth (downloading
     /// only while a transfer runs — a stopped run shows paused /
     /// failed / not-enough-space with its reason and a Resume,
-    /// never two states at once), then progress, then the
-    /// per-file detail block (live speed + ETA, both probe
-    /// speeds, the file being verified, one row per file).
+    /// never two states at once), then summary progress (current
+    /// file + phase, overall percent, speed/ETA), with the full
+    /// per-file detail behind a disclosure (Build 16).
     private var downloadProgress: some View {
         let snapshot = viewModel.downloadSnapshot
         return VStack(alignment: .leading, spacing: 6) {
@@ -305,12 +382,21 @@ struct ModelsView: View {
                 Text("Downloading bundles…")
                     .font(.headline)
             }
-            if snapshot.status == .downloading, let fileName = snapshot.fileName {
-                Text(fileName)
+            // Build 16: summary level — the ONE file being
+            // processed right now and its phase (DownloadSummary
+            // over the snapshot's rows), replacing the bare
+            // current-file line: during the hash drain it names
+            // the file being verified, which Builds ≤ 15 only
+            // showed inside the per-file list.
+            if (snapshot.isActive || snapshot.isValidating),
+               let current = aceSummary.currentFileName {
+                Text("\(aceSummary.phase == .verifying ? "Verifying" : "Downloading"): \(current)")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                ProgressView(value: snapshot.fileFraction)
+                if snapshot.status == .downloading {
+                    ProgressView(value: snapshot.fileFraction)
+                }
             }
             ProgressView(value: snapshot.overallFraction)
             Text("\(Int(snapshot.overallFraction * 100))% — "
@@ -338,23 +424,42 @@ struct ModelsView: View {
             // task byte counters, both sources' probe speeds, the
             // per-file list and the verification phase — detail
             // through information, never invented numbers.
+            // Build 16: the speed + ETA stay at summary level
+            // (below); the FULL detail — probe speeds, the
+            // verification readout and the per-file rows — moves
+            // behind this "File details" disclosure (André,
+            // 2026-12-09: the per-row list on the main screen is
+            // "too much"). It is one tap away, not deleted.
+            if snapshot.liveBytesPerSecond > 0 {
+                Text("Speed: \(SourceRaceResult.formatSpeed(snapshot.liveBytesPerSecond))"
+                    + (snapshot.etaSeconds > 0
+                        ? " — about \(Format.duration(snapshot.etaSeconds)) left" : ""))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else if snapshot.isActive {
+                Text("Speed: warming up…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             if let persistenceError = snapshot.persistenceError {
                 Text(persistenceError)
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
-            DownloadDetailBlock(
-                rows: snapshot.fileRows.map {
-                    (name: $0.name, label: $0.label, size: $0.sizeBytes,
-                     bytes: $0.bytesDownloaded, state: $0.state)
-                },
-                liveBytesPerSecond: snapshot.liveBytesPerSecond,
-                etaSeconds: snapshot.etaSeconds,
-                probeSpeedHF: snapshot.probeSpeedHF,
-                probeSpeedMirror: snapshot.probeSpeedMirror,
-                verifyingFileName: snapshot.verifyingFileName,
-                verifyingFraction: snapshot.verifyingFraction,
-                verifyingElapsedSeconds: snapshot.verifyingElapsedSeconds)
+            DisclosureGroup("File details") {
+                DownloadDetailBlock(
+                    rows: snapshot.fileRows.map {
+                        (name: $0.name, label: $0.label, size: $0.sizeBytes,
+                         bytes: $0.bytesDownloaded, state: $0.state)
+                    },
+                    liveBytesPerSecond: snapshot.liveBytesPerSecond,
+                    etaSeconds: snapshot.etaSeconds,
+                    probeSpeedHF: snapshot.probeSpeedHF,
+                    probeSpeedMirror: snapshot.probeSpeedMirror,
+                    verifyingFileName: snapshot.verifyingFileName,
+                    verifyingFraction: snapshot.verifyingFraction,
+                    verifyingElapsedSeconds: snapshot.verifyingElapsedSeconds)
+            }
             if snapshot.status == .downloading {
                 Text("Continues in the background if you leave the app. "
                     + "If a download stops, the reason appears here and "

@@ -14,13 +14,19 @@ struct ContentView: View {
     @StateObject private var player = AudioPlayer()
 
     var body: some View {
-        TabView {
+        // Build 16: the selection is the view model's, so a
+        // pending-wait action ("Download in Models") can take
+        // the user to the tab where that download lives.
+        TabView(selection: $viewModel.selectedTab) {
             ModelsView()
                 .tabItem { Label("Models", systemImage: "shippingbox") }
+                .tag(0)
             CreateView()
                 .tabItem { Label("Create", systemImage: "wand.and.stars") }
+                .tag(1)
             SongsView()
                 .tabItem { Label("Songs", systemImage: "music.note.list") }
+                .tag(2)
         }
         .environmentObject(viewModel)
         .environmentObject(player)
@@ -212,6 +218,12 @@ enum Format {
 /// speeds, the verification phase for the file being hashed,
 /// and one row per file with its state. Detail through
 /// information, never invented numbers (André's rule).
+/// Build 16: this block no longer sits on the main screens —
+/// André's order (2026-12-09) is summary on the surface
+/// (DownloadSummary: current file + phase, overall progress,
+/// speed/ETA), with THIS full detail one tap away behind each
+/// entry's "File details" disclosure (Models entries, and the
+/// Create tab's writing-model download block).
 struct DownloadDetailBlock: View {
     let rows: [(name: String, label: String, size: Int64, bytes: Int64, state: String)]
     let liveBytesPerSecond: Double

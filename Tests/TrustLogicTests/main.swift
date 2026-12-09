@@ -174,12 +174,17 @@ check(VariationStore.next(documentsDirectory: variationDir) == 3,
 // intent x downloader states -> (blocker, phase, action).
 // The Build 11 screenshot state is the first row: ACE ready,
 // Gemma neither ready nor running, no in-process failure.
+// Build 16: the helper's gemmaBegun defaults to TRUE — this
+// matrix (and the Build 14/15 sections) models a writing-model
+// download the user began in Models. The never-begun world has
+// its own section at the end of this file.
 
 func wait(
     aceReady: Bool = true, aceActive: Bool = false, aceValidating: Bool = false,
     aceFraction: Double = 1,
     gemmaReady: Bool = false, gemmaActive: Bool = false, gemmaValidating: Bool = false,
     gemmaFailure: String? = nil, gemmaFraction: Double = 0,
+    gemmaBegun: Bool = true,
     autoRestartUsed: Bool = false, setupAcknowledged: Bool = true,
     chainArmed: Bool = true
 ) -> PendingWait? {
@@ -191,6 +196,7 @@ func wait(
         gemmaValidating: gemmaValidating, gemmaFailure: gemmaFailure,
         gemmaFraction: gemmaFraction, gemmaBytesDownloaded: 0, gemmaBytesTotal: 0,
         gemmaLiveBytesPerSecond: -1,
+        gemmaBegun: gemmaBegun,
         autoRestartUsed: autoRestartUsed, setupAcknowledged: setupAcknowledged,
         chainArmed: chainArmed)
 }
@@ -460,6 +466,126 @@ check(!PendingWaitPresentation.gemmaLandingCaption(action: nil)
 check(!PendingWaitPresentation.gemmaLandingCaption(action: .surfaceStalled)
         .contains("automatically"),
       "landing caption/stalled: nothing about automation is promised")
+
+// MARK: - Build 16: the writing model is a Models download
+//
+// André's order (2026-12-09): the writing model downloads from
+// the Models section, as part of setup — the first-Create-tap
+// start "doesn't make sense". The derivation gains gemmaBegun:
+// whether the user ever began that download in Models. The
+// matrix above runs with gemmaBegun == true (the helper's
+// default), so every Build 12–15 expectation stands for a BEGUN
+// download. The checks below pin the never-begun world:
+//
+// 1. STATE-LEVEL: for EVERY combination of the other flags, a
+//    never-begun Gemma wait derives .downloadInModels — never
+//    .restartGemma. The view model's reconciliation starts a
+//    download ONLY on .restartGemma/.restartACE, so this is
+//    the guarantee that no Create-side path (a tap, a parked
+//    intent, a launch reconciliation) can start the writing
+//    model's download. Create never initiates it — by
+//    derivation, not by discipline.
+for armed in [true, false] {
+    for restartUsed in [true, false] {
+        for acknowledged in [true, false] {
+            let w = wait(gemmaBegun: false, autoRestartUsed: restartUsed,
+                         setupAcknowledged: acknowledged, chainArmed: armed)
+            check(w?.blocker == .gemma && w?.action == .downloadInModels,
+                  "wait/never-begun: armed=\(armed) restartUsed=\(restartUsed) ack=\(acknowledged) -> downloadInModels, never a start")
+        }
+    }
+}
+// A never-begun wait keeps the stalled PHASE (nothing is
+// running — the presentation keys its headline off the action),
+// and an in-process failure cannot occur for a download nobody
+// started, so the reason stays nil by construction.
+check(wait(gemmaBegun: false)?.phase == .stalled(reason: nil),
+      "wait/never-begun: phase is stalled(nil) — not running, no invented reason")
+
+// 2. The begun world is unchanged: a Models-started download
+//    that stalls keeps the Resume semantics — in-session it
+//    earns the one auto-restart; restored, it surfaces with
+//    Resume (the André presentation checks above already assert
+//    the begun+restored value; these pin the derivation).
+check(wait(gemmaBegun: true)?.action == .restartGemma,
+      "wait/begun, in-session: stalled Models-started download -> restartGemma (resume in place)")
+check(wait(gemmaBegun: true, chainArmed: false)?.action == .surfaceStalled,
+      "wait/begun, restored: stalled Models-started download -> surface with Resume")
+
+// 3. PRESENTATION of the never-begun wait — the strings André
+//    will actually read, asserted as one value with negatives.
+let neverBegun = presentation(wait(gemmaBegun: false, chainArmed: false))
+check(neverBegun?.headline
+        == "Next: a Rock song — the writing model isn't downloaded yet.",
+      "presentation/never-begun: headline says not-downloaded, not not-running")
+check(neverBegun?.detail?.contains("Models tab") == true
+      && neverBegun?.detail?.contains("Create never starts it") == true,
+      "presentation/never-begun: detail names the Models download and Create's non-role")
+check(neverBegun?.detail?.contains("starts automatically") == false
+      && neverBegun?.detail?.contains("restarted") == false
+      && neverBegun?.detail?.contains("Resume") == false,
+      "presentation/never-begun: no auto-start promise, no restart claim, no Resume for a download that never began")
+check(neverBegun?.actions == [.downloadInModels, .cancel],
+      "presentation/never-begun: action set is Download in Models + Cancel — on EVERY surface")
+check(neverBegun?.showsProgress == false,
+      "presentation/never-begun: no progress bar for a download that isn't running")
+check(PendingWaitAction.downloadInModels.title == "Download in Models",
+      "presentation/never-begun: the action's button title is 'Download in Models'")
+// The same value for an in-session (armed) never-begun wait:
+// arming changes nothing — the model is downloaded in Models
+// or not at all.
+check(presentation(wait(gemmaBegun: false))?.actions == [.downloadInModels, .cancel]
+      && presentation(wait(gemmaBegun: false))?.headline
+        == "Next: a Rock song — the writing model isn't downloaded yet.",
+      "presentation/never-begun (armed): identical value — a Create tap cannot improve on Models")
+
+// MARK: - Build 16: download summary derivation
+//
+// The Models screen's summary line: the ONE file being
+// processed + its phase, derived from a multi-file snapshot's
+// rows. The full list still exists behind "File details"; this
+// is what the surface shows.
+
+func summary(
+    _ rows: [(String, String)],
+    verifying: String? = nil,
+    active: String? = nil
+) -> DownloadSummary {
+    DownloadSummary.derive(
+        rows: rows.map { (name: $0.0, state: $0.1) },
+        verifyingFileName: verifying, activeFileName: active)
+}
+
+let midDownload = summary([("config.json", "verified"),
+                           ("model.safetensors", "downloading"),
+                           ("tokenizer.json", "waiting")])
+check(midDownload.currentFileName == "model.safetensors" && midDownload.phase == .downloading,
+      "summary: the transferring file is current, phase downloading")
+let drain = summary([("model.safetensors", "verifying"),
+                     ("config.json", "verified")],
+                    verifying: "model.safetensors")
+check(drain.currentFileName == "model.safetensors" && drain.phase == .verifying,
+      "summary: hash drain -> the file being verified is current, phase verifying")
+let drainNoName = summary([("a.safetensors", "landed"),
+                           ("b.safetensors", "verifying")])
+check(drainNoName.currentFileName == "b.safetensors" && drainNoName.phase == .verifying,
+      "summary: a verifying row is found even without the snapshot's verifying name")
+let concurrent = summary([("landed.safetensors", "verifying"),
+                          ("next.safetensors", "downloading")],
+                         verifying: "landed.safetensors")
+check(concurrent.currentFileName == "next.safetensors" && concurrent.phase == .downloading,
+      "summary: a live transfer outranks a sibling's concurrent verification (verification is detail)")
+let betweenFiles = summary([("a.safetensors", "partial"),
+                            ("b.safetensors", "waiting")],
+                           active: "a.safetensors")
+check(betweenFiles.currentFileName == "a.safetensors" && betweenFiles.phase == .downloading,
+      "summary: between row updates, the downloader's active file is the fallback")
+let nothingRunning = summary([("a.safetensors", "waiting"),
+                              ("b.safetensors", "waiting")])
+check(nothingRunning.currentFileName == nil && nothingRunning.phase == nil,
+      "summary: nothing in flight -> no current file invented")
+check(summary([]).currentFileName == nil && summary([]).phase == nil,
+      "summary: no files -> empty summary")
 
 if failures > 0 {
     print("\n\(failures) FAILURE(S)")

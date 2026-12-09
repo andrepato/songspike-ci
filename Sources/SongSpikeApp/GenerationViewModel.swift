@@ -38,6 +38,13 @@ final class GenerationViewModel: ObservableObject {
             GemmaDownloader.shared.noteSourcePreferenceChanged()
         }
     }
+    /// Build 16: the tab bar's selection lives here so a
+    /// pending-wait action can take the user to a tab — the
+    /// "Download in Models" action of a never-downloaded writing
+    /// model selects the Models tab (index 0). It never starts
+    /// anything; it only moves the user to where the download
+    /// deliberately lives.
+    @Published var selectedTab: Int = 0
     @Published var tier: PlannerTier = .int8 {
         didSet {
             refreshModelsReady()
@@ -281,6 +288,21 @@ final class GenerationViewModel: ObservableObject {
         PendingCreateStore.clear(documentsDirectory: documentsDirectory)
     }
 
+    /// Build 16: was the writing-model download ever BEGUN —
+    /// the user started it in Models at some point (a live or
+    /// failed run, bytes on disk from a partial attempt), as
+    /// opposed to never touched (idle, zero bytes, every file
+    /// still waiting). PendingWaitLogic keys the Gemma wait's
+    /// action on this: never-begun derives the Models-download
+    /// action; begun-but-stalled keeps the Resume semantics.
+    private var gemmaDownloadBegun: Bool {
+        gemmaSnapshot.status != .idle
+            || gemmaSnapshot.bytesDownloaded > 0
+            || gemmaSnapshot.fileRows.contains {
+                $0.bytesDownloaded > 0 || $0.state != "waiting"
+            }
+    }
+
     /// Build 12: derive the pending intent's wait state from the
     /// two downloaders' live snapshots, and RECONCILE it — a wait
     /// whose download is not running is acted on (one restart per
@@ -316,6 +338,7 @@ final class GenerationViewModel: ObservableObject {
             gemmaBytesDownloaded: gemmaSnapshot.bytesDownloaded,
             gemmaBytesTotal: gemmaSnapshot.bytesTotal,
             gemmaLiveBytesPerSecond: gemmaSnapshot.liveBytesPerSecond,
+            gemmaBegun: gemmaDownloadBegun,
             autoRestartUsed: pendingAutoRestartUsed,
             setupAcknowledged: setupAcknowledged,
             // Build 14: only a wait the user created in THIS
@@ -331,12 +354,16 @@ final class GenerationViewModel: ObservableObject {
         guard allowAction, launchGate.mayAutoRestart, let wait else { return }
         switch wait.action {
         case .restartGemma:
+            // Build 16: reachable only for a download the user
+            // began in Models (PendingWaitLogic derives
+            // .downloadInModels for a never-begun one) — this
+            // resumes THEIR download; it never begins one.
             pendingAutoRestartUsed = true
             gemmaDownloader.start(userInitiated: false)
         case .restartACE:
             pendingAutoRestartUsed = true
             downloadModels()
-        case .waitAuto, .awaitUser, .surfaceStalled:
+        case .waitAuto, .awaitUser, .surfaceStalled, .downloadInModels:
             break
         }
     }
@@ -353,6 +380,14 @@ final class GenerationViewModel: ObservableObject {
             downloadModels()
         case .makeItNow:
             continuePendingCreate()
+        case .downloadInModels:
+            // Build 16: navigation only — the user is taken to
+            // the Models tab, where the writing model's own
+            // Download button starts the download on THEIR tap
+            // there. Starting it from here would make Create
+            // the initiator, which is exactly what André
+            // removed (2026-12-09).
+            selectedTab = 0
         case .cancel:
             cancelPendingCreate()
         }
@@ -759,6 +794,29 @@ final class GenerationViewModel: ObservableObject {
         gemmaDownloader.start()
     }
 
+    /// Build 16: the Models tab's writing-model Download button
+    /// — the ONLY first start of the Gemma download. André's
+    /// order (2026-12-09): the writing model is a setup download
+    /// that lives in Models; Builds ≤ 15 started it as a side
+    /// effect of the first Create tap, which "doesn't make
+    /// sense". The gates match the music models': the capability
+    /// verdict and the setup acknowledgement both precede it —
+    /// the honesty section now describes BOTH downloads as
+    /// setup, and its acknowledgement unlocks both.
+    func downloadGemma() {
+        guard capability.isSupported else {
+            errorMessage = capabilityMessage
+            return
+        }
+        guard !needsSetupIntro else {
+            errorMessage = "See \u{201C}Before the first song\u{201D} at the top — "
+                + "the downloads start from there, once you've seen what setup involves."
+            return
+        }
+        errorMessage = nil
+        gemmaDownloader.start()
+    }
+
     /// Re-downloads just the file the integrity checks named as
     /// corrupt (Build 4), through the downloader's normal
     /// storage-gated flow.
@@ -1047,11 +1105,14 @@ final class GenerationViewModel: ObservableObject {
 
     // MARK: - Gemma one-button creation (Build 9)
 
-    /// One tap on a style: (download the writing model if needed →)
-    /// Gemma writes a brand-new song in that style → Gemma unloads
-    /// → ACE-Step performs it. The style is the ONLY choice (Build
-    /// 10); everything else stays automatic — per-tap variation
-    /// rotates mood/theme inside the style.
+    /// One tap on a style: Gemma writes a brand-new song in that
+    /// style → Gemma unloads → ACE-Step performs it — or, when a
+    /// download is still missing, the tap parks a persisted
+    /// intent that waits for it (Build 16: a missing writing
+    /// model is waited for, never downloaded from here). The
+    /// style is the ONLY choice (Build 10); everything else
+    /// stays automatic — per-tap variation rotates mood/theme
+    /// inside the style.
     /// The user's own entry point: the style sheet's tap and the
     /// parked intent's "Make it now" (via continuePendingCreate)
     /// are the ONLY callers. Build 14 (crash review #1): a tap
@@ -1069,9 +1130,11 @@ final class GenerationViewModel: ObservableObject {
     /// The create chain's branching, shared by the user's tap
     /// (via createSong) and by a permitted snapshot/foreground
     /// advance (via advancePendingIntentIfPermitted): wait on the
-    /// downloads (persisted intent), start the writing model's
-    /// download, or — everything ready — start the chain through
-    /// the foreground choke point.
+    /// downloads (persisted intent) or — everything ready — start
+    /// the chain through the foreground choke point. Build 16:
+    /// "wait" is all it can do about a missing writing model —
+    /// this function no longer starts the Gemma download (the
+    /// Models tab's Download button is its only start).
     private func advanceCreateChain(style: SongStyle) {
         pendingStyle = style
         // Build 11 (P0.1): EVERY outcome of a Create tap is visible
@@ -1142,14 +1205,22 @@ final class GenerationViewModel: ObservableObject {
             return
         }
         guard GemmaBundle.isDownloaded else {
-            // First tap without the writing model: start its
-            // download (visible progress under the button); the
-            // snapshot handler continues the chain automatically
-            // when the download lands and verifies — gated, per
-            // Build 14, on this session's tap having armed it.
+            // Build 16: the writing model is missing and Create
+            // does NOT start its download — André's order
+            // (2026-12-09): it downloads from the Models tab, as
+            // part of setup. The intent is parked (persisted);
+            // its derived wait names the missing model and
+            // offers "Download in Models", and the feedback says
+            // the same here. When the model lands (downloaded
+            // deliberately in Models), the gated advance picks
+            // the intent up exactly as for any other wait.
+            // Builds ≤ 15 called gemmaDownloader.start() here —
+            // the first-Create-tap surprise download André
+            // removed.
             setPendingCreate(style: style)
-            createFeedback = nil
-            gemmaDownloader.start()
+            createFeedback = "The writing model isn't downloaded yet — "
+                + "it downloads from the Models tab (about 0.8 GB), as part of setup. "
+                + "Your \(style.name) song is saved and waits until it's ready."
             return
         }
         createFeedback = nil

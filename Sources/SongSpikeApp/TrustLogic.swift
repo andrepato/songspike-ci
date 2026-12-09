@@ -249,9 +249,20 @@ enum PendingAction: Equatable, Sendable {
     /// launch ordering falls out (crash review #1).
     case awaitUser
     /// Dead wait: restart the Gemma download (once per launch).
+    /// Build 16: reachable only when the download was actually
+    /// begun (in Models, by the user) — a never-begun download
+    /// derives `.downloadInModels` instead, so no path from a
+    /// Create-side wait can start it.
     case restartGemma
     /// Dead wait: restart the ACE-Step download (once per launch).
     case restartACE
+    /// Build 16: the writing model was NEVER downloaded — not a
+    /// stall, a missing setup step. André's order (2026-12-09):
+    /// the writing model downloads from the Models section, as
+    /// part of setup; Create never starts it. The wait's action
+    /// is therefore not a restart and not a resume — it points
+    /// at the Models download, and the intent waits.
+    case downloadInModels
     /// Dead wait, already auto-restarted once this launch (or the
     /// setup intro has not been acknowledged, or the intent was
     /// restored at launch and the user has not acted): say so
@@ -285,6 +296,14 @@ struct PendingWait: Equatable, Sendable {
 /// flight, `.surfaceStalled` when it is dead — because launch
 /// and restore never start work (see LaunchGate below).
 ///
+/// Build 16 adds `gemmaBegun`: whether the writing-model
+/// download was ever begun (the user started it in Models —
+/// bytes on disk, a live or failed run, anything but the
+/// never-touched idle state). A never-begun Gemma wait derives
+/// `.downloadInModels` under every flag combination: the
+/// writing model is a setup download now, and no Create-side
+/// derivation may start it (André, 2026-12-09).
+///
 /// Build 12 exists because Build 11 never derived this: the
 /// intent waited on "the downloads" as an undifferentiated whole,
 /// the Gemma downloader's failure lived only in process memory,
@@ -310,6 +329,7 @@ enum PendingWaitLogic {
         gemmaBytesDownloaded: Int64,
         gemmaBytesTotal: Int64,
         gemmaLiveBytesPerSecond: Double,
+        gemmaBegun: Bool,
         autoRestartUsed: Bool,
         setupAcknowledged: Bool,
         chainArmed: Bool
@@ -362,15 +382,28 @@ enum PendingWaitLogic {
             return PendingWait(
                 blocker: .gemma,
                 phase: .stalled(reason: gemmaFailure),
+                // Build 16: a writing-model download that was
+                // never begun is not a stall at all — it is a
+                // setup step the user has not taken. It derives
+                // the Models-download action under EVERY flag
+                // combination (armed or restored, restart unused
+                // or spent): no derivation from a Create-side
+                // wait may start this download, so the one
+                // auto-restart and the Resume semantics below
+                // apply only to a download the user DID begin
+                // in Models.
                 // A failure delivered in THIS process (reason
                 // present) is handled by the snapshot handler's
                 // own clear-and-explain path — never auto-restart
-                // over it. A reason-less stall is a previous
-                // process's death: that one gets the restart —
-                // but only when the user created the wait in
-                // this session (Build 14: a restored intent's
-                // dead wait surfaces instead of restarting).
-                action: gemmaFailure != nil || autoRestartUsed || !setupAcknowledged || !chainArmed
+                // over it. A reason-less stall of a BEGUN download
+                // is a previous process's death: that one gets
+                // the restart — but only when the user created
+                // the wait in this session (Build 14: a restored
+                // intent's dead wait surfaces instead of
+                // restarting).
+                action: !gemmaBegun
+                    ? .downloadInModels
+                    : gemmaFailure != nil || autoRestartUsed || !setupAcknowledged || !chainArmed
                     ? .surfaceStalled : .restartGemma,
                 fraction: gemmaFraction,
                 bytesDownloaded: gemmaBytesDownloaded,
@@ -394,6 +427,12 @@ enum PendingWaitAction: Equatable, Hashable, Sendable {
     /// Everything the intent needs is downloaded: start the
     /// chain now, on the user's tap.
     case makeItNow
+    /// Build 16: the writing model was never downloaded — send
+    /// the user to the Models tab, where its Download button
+    /// lives. This action NEVER starts the download itself:
+    /// Create (and every surface rendering the wait) must not
+    /// be able to initiate it (André, 2026-12-09).
+    case downloadInModels
     /// Drop the parked request.
     case cancel
 
@@ -404,6 +443,7 @@ enum PendingWaitAction: Equatable, Hashable, Sendable {
         case .resume(.gemma): return "Resume writing-model download"
         case .resume(.aceStep): return "Resume music-model download"
         case .makeItNow: return "Make it now"
+        case .downloadInModels: return "Download in Models"
         case .cancel: return "Cancel"
         }
     }
@@ -476,7 +516,14 @@ struct PendingWaitPresentation: Equatable, Sendable {
         case (.aceStep, .stalled(_)):
             headline = "Next: a \(styleName) song — but the music-model download is not running."
         case (.gemma, .stalled(_)):
-            headline = "Next: a \(styleName) song — but the writing-model download is not running."
+            // Build 16: a never-begun writing-model download is
+            // not "not running" — it was never started, because
+            // starting it is a Models-tab setup act, not
+            // something a dead download did. The headline says
+            // the plainer truth for that action.
+            headline = wait.action == .downloadInModels
+                ? "Next: a \(styleName) song — the writing model isn't downloaded yet."
+                : "Next: a \(styleName) song — but the writing-model download is not running."
         }
         let detail: String
         let actions: [PendingWaitAction]
@@ -503,6 +550,17 @@ struct PendingWaitPresentation: Equatable, Sendable {
             detail = "That download had stopped. SongSpike is restarting it — "
                 + "your \(styleName) song starts automatically when it lands."
             actions = [.cancel]
+        case .downloadInModels:
+            // Build 16: the writing model is a setup download
+            // that lives in Models. The words name the one
+            // action offered — go to Models and download it
+            // there — and promise nothing automatic: the song
+            // waits, saved, until the model is ready and the
+            // user says "Make it now".
+            detail = "The writing model (about 0.8 GB) is part of setup — "
+                + "it downloads from the Models tab, and Create never starts it. "
+                + "Your \(styleName) song stays saved here until it's ready."
+            actions = [.downloadInModels, .cancel]
         case .surfaceStalled:
             // A dead wait the app will not restart on its own:
             // the words name exactly the actions offered below
@@ -628,4 +686,59 @@ struct LaunchGate: Equatable, Sendable {
     /// derives `.surfaceStalled` for it; this is the second,
     /// independent lock on the same door).
     var mayAutoRestart: Bool { restoreFinished && userArmed }
+}
+
+// MARK: - Download summary (Build 16)
+
+/// What a model entry's summary line names: the ONE file being
+/// processed right now, and what is being done to it.
+enum DownloadPhase: Equatable, Sendable {
+    case downloading
+    case verifying
+}
+
+/// Build 16: the summary-level view of a multi-file download,
+/// derived purely from the snapshot's per-file rows — André's
+/// order (2026-12-09): the Models screen no longer lists every
+/// file per row ("that's too much"); it answers "what is it
+/// doing right now?" with the current file's name + phase, on
+/// top of the overall bytes/percent/speed the entry already
+/// shows. The full per-file list still exists — one tap away,
+/// behind the entry's "File details" disclosure, rendered from
+/// the same rows this summary derives from.
+///
+/// Priority is deliberate: a live transfer is the headline act,
+/// so a row in the "downloading" state wins even while a landed
+/// sibling is being hash-verified alongside it (the downloaders
+/// chain the next file first and verify landed files
+/// concurrently — that verification is detail, in the
+/// disclosure). With no transfer running, the file being
+/// verified is the current one (the final hash drain). The
+/// downloader's own active-file name is the fallback for states
+/// the rows don't mark (e.g. a file between row updates).
+/// Nothing current → both fields nil, and the entry shows no
+/// current-file line at all rather than inventing one.
+struct DownloadSummary: Equatable, Sendable {
+    var currentFileName: String?
+    var phase: DownloadPhase?
+
+    static func derive(
+        rows: [(name: String, state: String)],
+        verifyingFileName: String?,
+        activeFileName: String?
+    ) -> DownloadSummary {
+        if let downloading = rows.first(where: { $0.state == "downloading" }) {
+            return DownloadSummary(currentFileName: downloading.name, phase: .downloading)
+        }
+        if let verifyingFileName {
+            return DownloadSummary(currentFileName: verifyingFileName, phase: .verifying)
+        }
+        if let verifying = rows.first(where: { $0.state == "verifying" }) {
+            return DownloadSummary(currentFileName: verifying.name, phase: .verifying)
+        }
+        if let activeFileName {
+            return DownloadSummary(currentFileName: activeFileName, phase: .downloading)
+        }
+        return DownloadSummary(currentFileName: nil, phase: nil)
+    }
 }

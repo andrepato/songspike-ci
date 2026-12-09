@@ -237,6 +237,17 @@ struct CreateView: View {
                     Text("\(Int(viewModel.gemmaSnapshot.overallFraction * 100))% — "
                         + "\(Format.bytes(viewModel.gemmaSnapshot.bytesDownloaded)) of \(Format.bytes(viewModel.gemmaSnapshot.bytesTotal))")
                         .font(.footnote)
+                    // Build 16: live speed + ETA stay at summary
+                    // level here too; the per-file rows move
+                    // behind the same "File details" disclosure
+                    // the Models entries use.
+                    if viewModel.gemmaSnapshot.liveBytesPerSecond > 0 {
+                        Text("Speed: \(SourceRaceResult.formatSpeed(viewModel.gemmaSnapshot.liveBytesPerSecond))"
+                            + (viewModel.gemmaSnapshot.etaSeconds > 0
+                                ? " — about \(Format.duration(viewModel.gemmaSnapshot.etaSeconds)) left" : ""))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     if !viewModel.gemmaSnapshot.sourceLabel.isEmpty {
                         Text("Source: \(viewModel.gemmaSnapshot.sourceLabel)"
                             + (viewModel.gemmaSnapshot.sourceBytesPerSecond > 0
@@ -250,18 +261,20 @@ struct CreateView: View {
                             .font(.footnote)
                             .foregroundStyle(.orange)
                     }
-                    DownloadDetailBlock(
-                        rows: viewModel.gemmaSnapshot.fileRows.map {
-                            (name: $0.name, label: $0.label, size: $0.sizeBytes,
-                             bytes: $0.bytesDownloaded, state: $0.state)
-                        },
-                        liveBytesPerSecond: viewModel.gemmaSnapshot.liveBytesPerSecond,
-                        etaSeconds: viewModel.gemmaSnapshot.etaSeconds,
-                        probeSpeedHF: viewModel.gemmaSnapshot.probeSpeedHF,
-                        probeSpeedMirror: viewModel.gemmaSnapshot.probeSpeedMirror,
-                        verifyingFileName: viewModel.gemmaSnapshot.verifyingFileName,
-                        verifyingFraction: viewModel.gemmaSnapshot.verifyingFraction,
-                        verifyingElapsedSeconds: viewModel.gemmaSnapshot.verifyingElapsedSeconds)
+                    DisclosureGroup("File details") {
+                        DownloadDetailBlock(
+                            rows: viewModel.gemmaSnapshot.fileRows.map {
+                                (name: $0.name, label: $0.label, size: $0.sizeBytes,
+                                 bytes: $0.bytesDownloaded, state: $0.state)
+                            },
+                            liveBytesPerSecond: viewModel.gemmaSnapshot.liveBytesPerSecond,
+                            etaSeconds: viewModel.gemmaSnapshot.etaSeconds,
+                            probeSpeedHF: viewModel.gemmaSnapshot.probeSpeedHF,
+                            probeSpeedMirror: viewModel.gemmaSnapshot.probeSpeedMirror,
+                            verifyingFileName: viewModel.gemmaSnapshot.verifyingFileName,
+                            verifyingFraction: viewModel.gemmaSnapshot.verifyingFraction,
+                            verifyingElapsedSeconds: viewModel.gemmaSnapshot.verifyingElapsedSeconds)
+                    }
                     // Build 15: what happens when this download
                     // lands is the shared derivation's sentence
                     // (PendingWaitPresentation.gemmaLandingCaption)
@@ -273,8 +286,12 @@ struct CreateView: View {
                         .foregroundStyle(.secondary)
                 }
             } else if !viewModel.gemmaReady && viewModel.pendingCreateStyle == nil {
-                Text("First tap downloads the writing model (≈ 0.8 GB), "
-                    + "then creates the song. Later taps just create.")
+                // Build 16: the hint tells the truth about where
+                // the writing model comes from — the Models tab,
+                // as setup. Builds ≤ 15 said "first tap downloads
+                // the writing model", the behaviour André removed.
+                Text("The writing model isn't downloaded yet — it downloads "
+                    + "from the Models tab (it's part of setup), and Create never starts it.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

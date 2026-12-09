@@ -99,7 +99,8 @@ jobs:
 
       - name: Collect dSYM
         run: |
-          cp -R "$(find . -name '*.app.dSYM' | head -1)" ./SongSpike.app.dSYM
+          DSYM="$(find . -name '*.app.dSYM' | head -1)"
+          if [ -n "$DSYM" ]; then cp -R "$DSYM" ./SongSpike.app.dSYM; else echo "::warning::No .dSYM emitted by this build - artifact will not include symbols"; fi
 
       - name: Upload unsigned .app artifact
         uses: actions/upload-artifact@v4

@@ -183,4 +183,40 @@ clean_placeholders .build
 if [ -d xtool ] && find xtool -type f -name "$MARKER" | grep -q .; then
     fail "placeholder bundles remain in xtool/ output"
 fi
+
+# --- dSYM generation ---------------------------------------------------
+# The release objects are compiled WITH DWARF (SwiftPM's default
+# --debug-info-format is dwarf) and the linked app executable carries a
+# full STABS debug map — verified on Build 15's shipped binary: 719 OSO
+# entries covering every target (Cmlx 182, MLXLMCommon 126, MLX 44,
+# SongSpikeApp 23, ACEStepCore 20, ...). Nothing ever linked that map
+# into a .dSYM, because SwiftPM/xtool do not run dsymutil — and the .o
+# files the map points at exist only on this runner, so it must happen
+# HERE. Output goes under .build/ so the workflow's Collect step
+# (find . -name '*.app.dSYM') picks it up without copying onto itself.
+# The inner DWARF file is renamed to the shipped executable name
+# (SongSpike — the Assemble step renames SongSpikeApp -> SongSpike);
+# matching is by UUID, which the rename does not touch.
+if [ "$(uname)" = "Darwin" ]; then
+    APP_EXE="xtool/SongSpikeApp.app/SongSpikeApp"
+    [ -f "$APP_EXE" ] || fail "no app executable at $APP_EXE for dsymutil"
+    command -v dsymutil >/dev/null || fail "dsymutil not found on this runner"
+    DSYM_DIR=".build/SongSpike.app.dSYM"
+    rm -rf "$DSYM_DIR"
+    note "dsymutil: linking DWARF from .build objects"
+    dsymutil "$APP_EXE" -o "$DSYM_DIR" \
+        || fail "dsymutil failed"
+    mv "$DSYM_DIR/Contents/Resources/DWARF/SongSpikeApp" \
+       "$DSYM_DIR/Contents/Resources/DWARF/SongSpike"
+    # Prove the dSYM is real, not a shell: UUID must match the
+    # executable's, and it must contain compile units.
+    APP_UUID=$(dwarfdump --uuid "$APP_EXE" | awk '{print $2}')
+    DSYM_UUID=$(dwarfdump --uuid "$DSYM_DIR/Contents/Resources/DWARF/SongSpike" | awk '{print $2}')
+    [ "$APP_UUID" = "$DSYM_UUID" ] \
+        || fail "dSYM UUID $DSYM_UUID != app UUID $APP_UUID"
+    UNITS=$(dwarfdump --debug-info "$DSYM_DIR" 2>/dev/null | grep -c DW_TAG_compile_unit)
+    [ "${UNITS:-0}" -gt 0 ] \
+        || fail "dSYM contains no compile units — empty shell"
+    note "dSYM OK: uuid $DSYM_UUID, $UNITS compile units, $(du -sh "$DSYM_DIR" | cut -f1)"
+fi
 note "done; $(wc -l < "$SEEN_FILE" | tr -d ' ') bundle name(s) needed stubs"

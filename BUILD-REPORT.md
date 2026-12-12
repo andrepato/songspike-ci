@@ -2731,3 +2731,127 @@ a style. If writing fails again, Create → Diagnostics now shows
 "Last failure" with the real reason; share failure-diagnostics
 .jsonl (and gemma-last-output.txt if offered) back and the 270M
 cause gets fixed from evidence, not guesses.
+
+## Build 19 — dead share/copy buttons, 270M parse salvage, raw output in-app (2026-12-12)
+
+WHY. Three André reports on Build 18, in order: (1) his new
+diagnostics DID surface the 270M writing failure — stage writing,
+sub-step PARSE, "Gemma's answer could not be read as a song"
+(model gemma-3-270m-it-4bit; the model loads and generates, its
+output format failed the parser); (2) "The button to copy
+diagnostics doesn't work doesn't copy any text"; (3) "None of
+the blue buttons to share stuff work"; (4) "Change the app so we
+can see what the model wrote."
+
+SHARE/COPY — PROVEN CAUSE (from the Build 18 code). One shared
+mechanism, two defects. (a) NO control copied diagnostics text:
+the only UIPasteboard writes in the app were two "Copy
+measurement row" buttons copying a one-line performance row —
+and the writing-failure path never sets lastMeasurementRow, so
+in André's exact state the Diagnostics copy button was either
+absent or holding a stale row from an earlier engine run. The
+failure record was reachable only as selectable text and as
+share files. (b) Every share control (8 Diagnostics ShareLinks,
+Export WAV, per-song Share) was ShareLink(item:) over a bare
+sandbox file URL, the list computed once into @State at appear
+time: a bare file URL is shared as a LINK (URL's Transferable
+proxy representation) to a path inside the app's private
+sandbox — nothing usable arrives at any destination — and a
+file changed/deleted after listing was never re-checked, a
+silent dead tap by construction. (The device-side sheet
+behaviour itself cannot be reproduced from this Linux host;
+the fix removes the entire class by construction.)
+
+THE FIX. New DiagnosticsShare.swift (pure Foundation): one
+catalogue (a file is listed only when it exists AND is
+non-empty at check time), DiagnosticsText assembly (header +
+failure record detailText + stage/memory/thermal + measurement
+row + raw words; non-empty by construction; cold-launch
+complete because lastFailure and the raw output are disk-loaded
+at launch), RawWritingOutput store. Create → Diagnostics gains
+"Copy diagnostics" (assembled text at tap time, label flips to
+"Copied ✓" for 2 s). Every share row is now a Button that
+re-validates its file AT TAP TIME and presents
+UIActivityViewController (.sheet(item:) from the active screen)
+with a FileActivityItemSource vending the file itself; a
+vanished record refreshes the list and shows an orange note —
+never a silent tap. Export WAV and the per-song Share moved to
+the same path (shared components in ContentView.swift).
+
+WHAT THE MODEL WROTE. The songwriter now saves the raw answers
+after EVERY writing run (Build 18 saved only parse failures),
+same file (gemma-last-output.txt) via RawWritingOutput (header
++ the unchanged === attempt N === sections; legacy Build 18
+files still load, mtime as save date). Diagnostics shows a
+"What the model wrote" disclosure — provenance line, attempts
+labelled, monospaced selectable text — and the same disclosure
+inside the Last failure block when the failure is a parse
+failure. Empty state is a plain sentence, never a dead section.
+
+270M PARSE. What the strict parser demanded: a TITLE: label, a
+STYLE:/CAPTION:/TAGS: label with ≥ 10 chars, a LYRICS: header,
+and ≥ 40 cleaned lyric chars carrying at least one [Section]
+marker. SongParser.parse now runs the strict pass unchanged,
+then a SALVAGE pass: more label spellings (Song Title:, Genre:,
+style tags), em-dash/hyphen/equals separators, label-alone with
+the value on the next line, a markdown heading or standalone
+first line as title (chatty preambles skipped), lyrics with no
+LYRICS: header (body = after the header block) and no section
+markers (wrapped in a single [Verse]), caption falling back to
+the picked style's own captionTags (passed by the songwriter —
+never invented). Guards kept: a findable title and ≥ 3 lyric
+lines / ≥ 40 cleaned chars are still required, so refusals,
+empty answers and stray lines still fail and the raw text
+remains the evidence. The 270M tier additionally gets a
+simplified prompt contract (GemmaPersona.simplePrompt /
+simpleInstructions / simpleRepairPrompt: three labels, [Verse]
++ [Chorus], STYLE pre-filled from the style's tags), selected
+via GemmaBundle.isSmallTier; the 1B prompt, instructions and
+repair prompt are byte-identical to before.
+
+TESTS (host, local Swift 6.2): SongParserTests ALL PASS (incl.
+20 new salvage checks S1–S7: unlabelled free-form, drifted
+labels, em-dash title, split label/value, preamble-vs-title,
+no-caption-without-fallback = nil, garbage still nil);
+DiagnosticsShareTests 26/26 NEW (copy payload carries error /
+stage / sub-step / model / memory / row / raw words; cold
+payload non-empty with plain no-failure wording; catalogue
+excludes missing + zero-byte, tap-time revalidation flips on
+delete; raw store round-trip + legacy load + missing/empty =
+nil); FailureDiagnosticsTests, TrustLogicTests, SourceRacingTests
+ALL PASS; all 25 app Swift files parse clean.
+
+RELEASE RECORD. Code pushed BEFORE building: songspike ccbe4c7,
+ci mirror 6134b26 (trees verified identical). CI run 48984503041
+on songspike-ci main — SUCCESS. Artifact checks: arm64 Mach-O;
+Cmlx default.metallib exactly 2,388,216 B; binary contains
+"Copy diagnostics" / "What the model wrote" / assembled-text and
+salvage symbols. CI log "dSYM OK: uuid
+4B00148B-7C30-34E7-B996-120968DDCFCB, 1020 compile units, 241M"
+— app LC_UUID == dSYM UUID == 4B00148B… (read locally from both
+Mach-O files). prepare_spike.py 19; signed ONCE with the printed
+zsign command WITHOUT -e; seal verified slot-by-slot
+(verify_seal.py: all special slots, 12,390 code pages,
+CodeResources — SEAL VALID); entitlements =
+application-identifier S653V383ND.com.andrepato.songspike,
+increased-memory-limit, beta-reports-active; CFBundleVersion 19.
+Uploaded the Payload-only IPA (12,352,744 B) via upload_spike.py
+(BUILD="19"): buildUpload 2f81dc78-495f-4328-9c71-ab1420ae692b,
+assetDeliveryState COMPLETE. Live ASC API: processingState
+VALID, version 19, expired false, usesNonExemptEncryption false
+(finalize PATCH 409 "already set", read back false). Internal
+Testers assignment: 204, build in the group's builds list
+(verified via API). André's tester state INSTALLED (verified
+via API). dSYM preserved: CI artifact +
+spike-app-build/SongSpike.app.dSYM + stage19/Symbols/ (Symbols
+upload NOT re-attempted — the API route rejects it with 90171;
+Transporter remains a separate, un-ordered step).
+
+DEVICE VERDICT PENDING — André: update to Build 19 →
+Diagnostics → "Copy diagnostics" (label flips to Copied ✓) →
+paste anywhere to confirm the full text arrives; tap any Share
+button and the sheet now carries the real file. Then Create →
+pick a style: the 270M now writes against the simple contract
+behind the salvage parser, and whatever it writes — song or
+failure — its raw words are in Diagnostics under "What the
+model wrote".

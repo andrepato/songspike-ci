@@ -203,6 +203,15 @@ final class GenerationViewModel: ObservableObject {
     /// record survives the relaunch a failure often forces.
     @Published private(set) var lastFailure: FailureRecord?
 
+    /// Build 21: the most recent STOPPED run's record — who or
+    /// what asked for the stop, as recorded by the cancellation
+    /// flag at request time (InterruptionDiagnostics). Build 20's
+    /// run #4 was written up as "Cancelled from the UI" by
+    /// elimination and André had not cancelled it; stops are
+    /// recorded, not inferred, from this build. Loaded at launch
+    /// like the failure record.
+    @Published private(set) var lastInterruption: InterruptionRecord?
+
     let durationChoices = [30, 60, 180]
 
     private let engine: MusicEngine = MLXACEStepEngine()
@@ -490,6 +499,8 @@ final class GenerationViewModel: ObservableObject {
         // in Diagnostics from the first frame — it persists on
         // disk across the relaunch a failure can force.
         lastFailure = FailureDiagnostics.latest(documentsDirectory: documentsDirectory)
+        // Build 21: same for the last stopped run's record.
+        lastInterruption = InterruptionDiagnostics.latest(documentsDirectory: documentsDirectory)
         print(String(format: "SongSpike launch: footprint %.0f MB, available %.0f MB, per-app limit ≈ %.0f MB",
                      liveMemoryMB, availableMemoryMB, limitMB))
         // Build 7: the same line persisted to Documents/launch.json —
@@ -1031,19 +1042,24 @@ final class GenerationViewModel: ObservableObject {
                     }
                 )
             } catch is CancellationError {
-                outcome = "cancelled"
-                // Build 5 (fix 2): say which stop it was — a
-                // background stop is the screen-lock protection
-                // working, not a user cancel and not a crash.
-                // Build 7: the trigger is didEnterBackground now.
-                notes = cancellation.isBackgroundStopRequested
-                    ? "Stopped cleanly: app entered background (screen lock / app switch) mid-generation."
-                    : "Cancelled from the UI."
+                // Build 21: the stop's source is RECORDED data
+                // (the flag captured it when the stop was
+                // requested), never the Build ≤ 20 elimination
+                // that called every non-background stop
+                // "Cancelled from the UI" — the label André's
+                // Build 20 run #4 carried although he had not
+                // cancelled it. Outcome, note and the persisted
+                // interruption record all derive from the one
+                // recorded source via RunStopLabelling.
+                let stopSource = cancellation.recordedStopSource
+                outcome = RunStopLabelling.outcome(for: stopSource)
+                notes = RunStopLabelling.measurementNote(for: stopSource)
+                self.recordInterruption(stage: "performing")
                 // Build 11 (P0.2): a background stop is explained
                 // where the user will see it — Build 10 recorded
                 // the reason only in the run row's notes and left
                 // the UI on a bare "Cancelled".
-                if cancellation.isBackgroundStopRequested {
+                if stopSource == .backgroundStop {
                     let stoppedMessage = "Stopped because you left the app. "
                         + "Keep SongSpike open while a song is made — tap a style to start again."
                     if self.isCreatingSong {
@@ -1370,11 +1386,25 @@ final class GenerationViewModel: ObservableObject {
                 // left, the contract says the song stops, and the
                 // Create section says exactly that. A UI cancel
                 // (message nil) stays the plain "Cancelled" stage.
-                if cancellation.isBackgroundStopRequested {
+                // Build 21: the branch is chosen from the
+                // RECORDED stop source, and the stop is persisted
+                // as an interruption record whichever branch it
+                // takes — a writing-stage stop leaves the same
+                // evidence an engine-stage stop does.
+                let stopSource = cancellation.recordedStopSource
+                self.recordInterruption(stage: "writing")
+                if stopSource == .backgroundStop {
                     finishFailedChain(
                         message: "Stopped because SongSpike left the foreground. "
                             + "Songs are made with the app open — tap a style to start again.",
                         started: started)
+                } else if stopSource == .unrecorded {
+                    finishFailedChain(
+                        message: "The song stopped, but what stopped it was not recorded — "
+                            + "the interruption record in Diagnostics holds what was captured. "
+                            + "Tap a style to start again.",
+                        started: started,
+                        stageWord: "Interrupted")
                 } else {
                     finishFailedChain(message: nil, started: started)
                 }
@@ -1393,7 +1423,7 @@ final class GenerationViewModel: ObservableObject {
     /// persisted a FailureRecord — pull it into the published
     /// state so the Diagnostics section shows the concrete
     /// reason immediately, not after a relaunch.
-    private func finishFailedChain(message: String?, started: Date) {
+    private func finishFailedChain(message: String?, started: Date, stageWord: String? = nil) {
         ticker?.cancel()
         sampleMemory()
         if message != nil {
@@ -1403,7 +1433,9 @@ final class GenerationViewModel: ObservableObject {
         endBackgroundDrain()
         UIApplication.shared.isIdleTimerDisabled = false
         elapsedSeconds = Date().timeIntervalSince(started)
-        stageLabel = message == nil ? "Cancelled" : "Failed"
+        // Build 21: an unrecorded stop is labelled "Interrupted",
+        // not forced into the Cancelled/Failed pair.
+        stageLabel = stageWord ?? (message == nil ? "Cancelled" : "Failed")
         if let message {
             // Build 11 (P0.1): writing-step failures surface in
             // the Create section's own feedback line — Build 10
@@ -1416,9 +1448,35 @@ final class GenerationViewModel: ObservableObject {
         isCreatingSong = false
     }
 
-    func cancelGeneration() {
-        cancellation.cancel()
+    /// Build 21: a user cancel names its surface — the flag
+    /// records the source with the stop, so the run log and the
+    /// interruption record can state it as fact. Both call sites
+    /// are behind a confirmation dialog (see CreateView /
+    /// RunStatusBanner): reaching this function means the user
+    /// tapped Cancel AND confirmed the stop.
+    func cancelGeneration(source: RunStopSource) {
+        cancellation.cancel(source: source)
         stageLabel = "Cancelling…"
+    }
+
+    /// Build 21: persist the stopped run's interruption record
+    /// (stage + the stage label reached + the flag's recorded
+    /// source + memory/device) and surface it in Diagnostics.
+    /// Called from both stages' CancellationError catches, at
+    /// teardown — the moment the stop is known.
+    private func recordInterruption(stage: String) {
+        let record = InterruptionRecord(
+            date: ISO8601DateFormatter().string(from: Date()),
+            stage: stage,
+            stageLabel: stageLabel,
+            source: cancellation.recordedStopSource,
+            peakMemoryMB: peakMemoryMB,
+            availableMemoryMB: availableMemoryMB,
+            deviceModel: DeviceInfo.modelIdentifier,
+            osVersion: DeviceInfo.osVersion,
+            appBuild: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")
+        InterruptionDiagnostics.record(record, documentsDirectory: documentsDirectory)
+        lastInterruption = InterruptionDiagnostics.latest(documentsDirectory: documentsDirectory)
     }
 
     func copyMeasurementRow() {

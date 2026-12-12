@@ -26,7 +26,7 @@ struct RunRecord: Codable, Sendable, Identifiable {
     /// True only when generation completed — a jetsam kill ends the
     /// process, so no row is ever written for one; survival is implied
     /// by the row existing with `outcome == "completed"`.
-    var outcome: String // "completed" | "failed" | "cancelled" | "killed" (Build 5)
+    var outcome: String // "completed" | "failed" | "cancelled" | "interrupted" (Build 21: a stop whose recorded source is not a user cancel) | "killed" (Build 5)
     var outputFileName: String?
     var notes: String
     /// Build 5 (review fixes 1 + 8): the last stage the run reached

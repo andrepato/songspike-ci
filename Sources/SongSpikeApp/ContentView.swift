@@ -203,6 +203,10 @@ struct ElapsedLabel: View {
 /// in the WarningsBanner card idiom.
 struct RunStatusBanner: View {
     @EnvironmentObject private var viewModel: GenerationViewModel
+    /// Build 21: the banner's Cancel confirms first, like the
+    /// Create tab's (see CreateView) — one tap next to the tab
+    /// bar must not be able to kill a run unrecorded.
+    @State private var confirmStopRun = false
 
     var body: some View {
         Group {
@@ -217,9 +221,21 @@ struct RunStatusBanner: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button("Cancel", role: .destructive) {
-                            viewModel.cancelGeneration()
+                            confirmStopRun = true
                         }
                         .font(.footnote)
+                        .confirmationDialog(
+                            "Stop making this song?",
+                            isPresented: $confirmStopRun,
+                            titleVisibility: .visible
+                        ) {
+                            Button("Stop the song", role: .destructive) {
+                                viewModel.cancelGeneration(source: .userCancelBanner)
+                            }
+                            Button("Keep making it", role: .cancel) {}
+                        } message: {
+                            Text("The run stops and is recorded as your cancel.")
+                        }
                     }
                 }
                 .padding(10)

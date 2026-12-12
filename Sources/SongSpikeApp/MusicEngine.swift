@@ -92,6 +92,86 @@ enum MusicEngineError: Error, CustomStringConvertible {
     }
 }
 
+/// Build 21: WHO or WHAT asked a run to stop — recorded by the
+/// cancellation flag at the moment the stop is requested, never
+/// inferred afterwards. Through Build 20 the flag carried two
+/// anonymous bits and the run log labelled a stop by ELIMINATION:
+/// any CancellationError that was not a background stop was written
+/// up as "Cancelled from the UI", although no code recorded that a
+/// user ever tapped anything. André's Build 20 run #4 (2026-12-12)
+/// was recorded exactly that way and he stated plainly: "It was
+/// not me that cancelled it." From this build the source is data,
+/// set atomically with the stop bit (first stop wins), and every
+/// label derives from it via `RunStopLabelling`.
+enum RunStopSource: String, Codable, Equatable, Sendable {
+    /// The Create tab's Cancel button, confirmed in its dialog.
+    case userCancelCreate
+    /// The run banner's Cancel button (Models / Songs tabs),
+    /// confirmed in its dialog.
+    case userCancelBanner
+    /// The didEnterBackground observer: screen lock / app switch.
+    case backgroundStop
+    /// A stop bit was set without a recorded source. Kept as an
+    /// explicit value so the labelling can say "not recorded"
+    /// instead of guessing — the honest fallback, never a claim.
+    case unrecorded
+
+    /// The short truthful category for Diagnostics and the UI.
+    var kindLabel: String {
+        switch self {
+        case .userCancelCreate, .userCancelBanner:
+            return "User-cancelled"
+        case .backgroundStop:
+            return "Interrupted — the app left the foreground"
+        case .unrecorded:
+            return "Interrupted — stop source not recorded"
+        }
+    }
+
+    /// The concrete provenance, for the record's detail text.
+    var detailLabel: String {
+        switch self {
+        case .userCancelCreate:
+            return "Cancel button on the Create tab (tap confirmed in the stop dialog)"
+        case .userCancelBanner:
+            return "Cancel button in the run banner (tap confirmed in the stop dialog)"
+        case .backgroundStop:
+            return "app entered background (screen lock / app switch)"
+        case .unrecorded:
+            return "no stop source was recorded"
+        }
+    }
+}
+
+/// Build 21: the run log's wording for a stopped run, derived
+/// ONLY from the recorded stop source. Pure functions, pinned by
+/// InterruptionDiagnosticsTests — in particular the rule that an
+/// unrecorded stop is never written up as a user cancel.
+enum RunStopLabelling {
+    static func measurementNote(for source: RunStopSource) -> String {
+        switch source {
+        case .userCancelCreate:
+            return "Cancelled by the user — Cancel button on the Create tab."
+        case .userCancelBanner:
+            return "Cancelled by the user — Cancel button in the run banner."
+        case .backgroundStop:
+            return "Stopped cleanly: app entered background (screen lock / app switch) mid-generation."
+        case .unrecorded:
+            return "Interrupted — the stop's source was not recorded, so this run is NOT labelled a user cancel. See the interruption record in Diagnostics."
+        }
+    }
+
+    /// The run row's outcome word for a stopped run.
+    static func outcome(for source: RunStopSource) -> String {
+        switch source {
+        case .userCancelCreate, .userCancelBanner:
+            return "cancelled"
+        case .backgroundStop, .unrecorded:
+            return "interrupted"
+        }
+    }
+}
+
 /// Cooperative cancellation flag. The direct engine API polls a throwing
 /// `checkpoint` closure before every planner token, DiT step and VAE
 /// window (ENGINE-NOTES.md), so a shared flag is the cleanest bridge
@@ -99,6 +179,15 @@ enum MusicEngineError: Error, CustomStringConvertible {
 final class CancellationFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
+    /// Build 21: the provenance of the FIRST stop request (see
+    /// RunStopSource) and when it landed. Set under the same lock,
+    /// in the same call that sets a stop bit, so a stop can never
+    /// exist without its source being on record — the Build 20
+    /// gap. First stop wins: a later request (e.g. a Cancel tap
+    /// while a background stop is already draining) does not
+    /// rewrite why the run actually stopped.
+    private var sourceValue: RunStopSource?
+    private var stopDateValue: Date?
     /// Build 5 (review fix 2): set when the app leaves the foreground
     /// (screen lock / app switch) mid-generation. The engine
     /// checkpoint throws on it exactly like a UI cancel, so the run
@@ -109,15 +198,26 @@ final class CancellationFlag: @unchecked Sendable {
     /// willResignActive — Control Center no longer kills runs.
     private var backgroundValue = false
 
-    func cancel() {
+    /// A user-confirmed cancel from the named surface. The
+    /// source is required — there is no anonymous cancel any
+    /// more (Build 21).
+    func cancel(source: RunStopSource) {
         lock.lock()
         value = true
+        if stopDateValue == nil {
+            sourceValue = source
+            stopDateValue = Date()
+        }
         lock.unlock()
     }
 
     func requestBackgroundStop() {
         lock.lock()
         backgroundValue = true
+        if stopDateValue == nil {
+            sourceValue = .backgroundStop
+            stopDateValue = Date()
+        }
         lock.unlock()
     }
 
@@ -125,7 +225,26 @@ final class CancellationFlag: @unchecked Sendable {
         lock.lock()
         value = false
         backgroundValue = false
+        sourceValue = nil
+        stopDateValue = nil
         lock.unlock()
+    }
+
+    /// Build 21: the recorded source of the stop that fired —
+    /// `.unrecorded` when a stop bit is somehow set without one
+    /// (defensive; every setter now records), so callers label
+    /// from data instead of eliminating alternatives.
+    var recordedStopSource: RunStopSource {
+        lock.lock()
+        defer { lock.unlock() }
+        return sourceValue ?? .unrecorded
+    }
+
+    /// When the first stop was requested, if one was recorded.
+    var recordedStopDate: Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopDateValue
     }
 
     var isCancelled: Bool {
@@ -134,6 +253,9 @@ final class CancellationFlag: @unchecked Sendable {
         return value || backgroundValue
     }
 
+    /// Whether the background bit is set. Build 21: the run
+    /// paths branch on `recordedStopSource` instead; this stays
+    /// for the flag's own documentation value in tests.
     var isBackgroundStopRequested: Bool {
         lock.lock()
         defer { lock.unlock() }

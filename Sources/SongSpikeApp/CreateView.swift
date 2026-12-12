@@ -45,6 +45,10 @@ struct CreateView: View {
     /// Build 19: the writing model's latest raw words, loaded
     /// from disk (cold-launch safe) — "What the model wrote".
     @State private var rawOutput: RawWritingOutput?
+    /// Build 21: the running section's Cancel asks first — a
+    /// stray tap on the row can no longer kill a run outright
+    /// (see the stop-provenance work in InterruptionDiagnostics).
+    @State private var confirmStopRun = false
 
     var body: some View {
         NavigationStack {
@@ -136,6 +140,8 @@ struct CreateView: View {
             osVersion: DeviceInfo.osVersion,
             failure: viewModel.lastFailure
                 ?? FailureDiagnostics.latest(documentsDirectory: documents),
+            interruption: viewModel.lastInterruption
+                ?? InterruptionDiagnostics.latest(documentsDirectory: documents),
             stageLabel: viewModel.stageLabel,
             liveMemoryMB: viewModel.liveMemoryMB,
             peakMemoryMB: viewModel.peakMemoryMB,
@@ -419,8 +425,28 @@ struct CreateView: View {
                         .font(.body.monospaced())
                         .textSelection(.enabled)
                 }
+                // Build 21: Cancel CONFIRMS first. Through
+                // Build 20 this row-wide Form button set the
+                // cancellation flag on a single tap — and the
+                // run it killed was logged "Cancelled from the
+                // UI" with no record of the tap. Now the tap
+                // only opens the dialog; the confirmed stop is
+                // what sets the flag, with this surface recorded
+                // as its source.
                 Button("Cancel", role: .destructive) {
-                    viewModel.cancelGeneration()
+                    confirmStopRun = true
+                }
+                .confirmationDialog(
+                    "Stop making this song?",
+                    isPresented: $confirmStopRun,
+                    titleVisibility: .visible
+                ) {
+                    Button("Stop the song", role: .destructive) {
+                        viewModel.cancelGeneration(source: .userCancelCreate)
+                    }
+                    Button("Keep making it", role: .cancel) {}
+                } message: {
+                    Text("The run stops and is recorded as your cancel.")
                 }
             }
         }
@@ -538,6 +564,28 @@ struct CreateView: View {
                     // further down.
                     rawOutputDisclosure
                 }
+            }
+            if let interruption = viewModel.lastInterruption {
+                // Build 21: the last STOPPED run's record — the
+                // recorded stop source (a confirmed Cancel tap
+                // and which button, the app leaving the
+                // foreground, or a source that was not recorded),
+                // the stage reached, and memory at the stop.
+                // Build 20's run #4 had none of this: the row
+                // said "Cancelled from the UI" and André had not
+                // cancelled it. Same idiom as Last failure.
+                Text("Last interruption")
+                    .font(.footnote.bold())
+                Text(interruption.oneLine)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+                DisclosureGroup("Interruption detail") {
+                    Text(interruption.detailText)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                .font(.footnote)
             }
             if let interruptedDownloadNotes = viewModel.interruptedDownloadNotes {
                 // Build 10: the previous process died during a

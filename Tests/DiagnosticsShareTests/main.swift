@@ -5,6 +5,8 @@ import Foundation
 //
 // Run from the repo root:
 //   swiftc Sources/SongSpikeApp/FailureDiagnostics.swift \
+//          Sources/SongSpikeApp/MusicEngine.swift \
+//          Sources/SongSpikeApp/InterruptionDiagnostics.swift \
 //          Sources/SongSpikeApp/DiagnosticsShare.swift \
 //          Tests/DiagnosticsShareTests/main.swift -o /tmp/diagshare-tests \
 //          && /tmp/diagshare-tests
@@ -69,12 +71,27 @@ let rawFixture = RawWritingOutput(
     outcome: "could not be read as a song",
     attempts: ["TITLE: X\nsome loose lyric lines the parser rejected"])
 
+// Build 21: an interruption fixture — a background stop during
+// the performing stage, the shape of André's Build 20 run #4
+// had it been recorded truthfully.
+let interruptionFixture = InterruptionRecord(
+    date: "2026-12-12T18:44:59Z",
+    stage: "performing",
+    stageLabel: "DiT step 31/50",
+    source: .backgroundStop,
+    peakMemoryMB: 2071,
+    availableMemoryMB: 391,
+    deviceModel: "iPhone14,5",
+    osVersion: "Version 27.0.1",
+    appBuild: "21")
+
 let assembled = DiagnosticsText.assemble(
     date: Date(timeIntervalSince1970: 1_765_000_100),
     appBuild: "19",
     deviceModel: "iPhone14,5",
     osVersion: "Version 27.0.1",
     failure: record,
+    interruption: interruptionFixture,
     stageLabel: "Failed",
     liveMemoryMB: 226,
     peakMemoryMB: 225,
@@ -96,6 +113,10 @@ check("copy payload: carries the measurement row",
       assembled.contains("| 7 | row |"))
 check("copy payload: carries the raw model words",
       assembled.contains("some loose lyric lines the parser rejected"))
+check("copy payload: carries the interruption section",
+      assembled.contains("LAST INTERRUPTION")
+        && assembled.contains("app entered background (screen lock / app switch)")
+        && assembled.contains("DiT step 31/50"))
 
 // No failure, no raw output (a cold launch before any run):
 // the payload must still be real text, never an empty string.
@@ -105,6 +126,7 @@ let coldAssembled = DiagnosticsText.assemble(
     deviceModel: "iPhone14,5",
     osVersion: "Version 27.0.1",
     failure: nil,
+    interruption: nil,
     stageLabel: "Ready",
     liveMemoryMB: 180,
     peakMemoryMB: 190,
@@ -115,6 +137,8 @@ let coldAssembled = DiagnosticsText.assemble(
 check("copy payload (cold): non-empty", !coldAssembled.isEmpty)
 check("copy payload (cold): says no failure plainly",
       coldAssembled.contains("No failure recorded."))
+check("copy payload (cold): says no interruption plainly",
+      coldAssembled.contains("No interruption recorded."))
 check("copy payload (cold): says nothing saved plainly",
       coldAssembled.contains("Nothing saved yet."))
 
@@ -122,6 +146,7 @@ check("copy payload (cold): says nothing saved plainly",
 
 // Fixtures: two real records, one zero-byte file, the rest absent.
 _ = writeFixture("failure-diagnostics.jsonl", "{\"stage\":\"writing\"}\n")
+_ = writeFixture("interruption-diagnostics.jsonl", "{\"stage\":\"performing\",\"source\":\"backgroundStop\"}\n")
 _ = writeFixture("gemma-last-output.txt", "=== attempt 1 (12 chars) ===\nloose output\n")
 _ = writeFixture("launch.json", "")
 
@@ -129,6 +154,7 @@ let available = DiagnosticsFileCatalog.available(in: scratch)
 let availableNames = available.map(\.fileName)
 check("catalogue: real records are listed",
       availableNames.contains("failure-diagnostics.jsonl")
+        && availableNames.contains("interruption-diagnostics.jsonl")
         && availableNames.contains("gemma-last-output.txt"))
 check("catalogue: zero-byte file is excluded",
       !availableNames.contains("launch.json"))

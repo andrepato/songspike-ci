@@ -555,14 +555,20 @@ check(presentation(wait(gemmaBegun: false))?.actions == [.downloadInModels, .can
       "presentation/never-begun (armed): identical value — a Create tap cannot improve on Models")
 
 // 4. Build 17: the size in the detail is the ACTIVE writing
-//    model's — an iPhone (270M) reads "about 0.2 GB", never the
-//    1B's "about 0.8 GB"; the default stays the 1B's label.
+//    model's, passed in by the view model. Build 20: the active
+//    model is the 1B on EVERY device again (the 270M experiment
+//    ended — its output echoed the prompt's placeholders instead
+//    of writing lyrics), so the iPhone surface now carries the
+//    same "about 0.8 GB" as the default; the 270M's "about
+//    0.2 GB" is no longer a label any surface presents for the
+//    writing model. (The catalogue itself — GemmaBundle.current
+//    == the 1B spec — is pinned in Tests/GemmaCatalogueTests.)
 let phonePresentation = PendingWaitPresentation.make(
     styleName: "Rock", wait: wait(gemmaBegun: false, chainArmed: false),
-    createReady: false, writingModelSizeLabel: "about 0.2 GB")
-check(phonePresentation?.detail?.contains("about 0.2 GB") == true
-      && phonePresentation?.detail?.contains("0.8 GB") == false,
-      "presentation/never-begun (iPhone): detail carries the 270M size label, not the 1B's")
+    createReady: false, writingModelSizeLabel: "about 0.8 GB")
+check(phonePresentation?.detail?.contains("about 0.8 GB") == true
+      && phonePresentation?.detail?.contains("0.2 GB") == false,
+      "presentation/never-begun (iPhone): detail carries the 1B size label (Build 20 — 270M reverted)")
 check(neverBegun?.detail?.contains("about 0.8 GB") == true,
       "presentation/never-begun (default): detail carries the 1B size label")
 

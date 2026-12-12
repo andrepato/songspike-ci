@@ -485,31 +485,9 @@ enum GemmaPersona {
         <lines>
         """
 
-    // MARK: - Small-tier contract (Build 19)
-
-    /// The 270M's contract, deliberately the simplest one it can
-    /// hold: three labels, two sections, eight lines, the STYLE
-    /// line's content GIVEN (copied, not composed — composing a
-    /// tag list is where the small model's answers wandered).
-    /// André's first 270M run died at the parse sub-step against
-    /// the full contract above; the 1B keeps that contract
-    /// unchanged, and the parser's salvage pass sits behind both.
-    static let simpleInstructions = """
-        You write very short songs. You always answer in the exact \
-        format you are shown, with no other words before or after.
-        """
-
-    static let simpleRepairPrompt = """
-        That could not be read. Write the song again, only like this:
-
-        TITLE: the song's name
-        STYLE: the style words, copied from the request
-        LYRICS:
-        [Verse]
-        four short lines
-        [Chorus]
-        four short lines
-        """
+    // Build 20: Build 19's small-tier contract (simpleInstructions /
+    // simpleRepairPrompt, for the 270M) was removed with the 270M —
+    // every device writes with the 1B against the contract above.
 }
 
 /// Build 10: the ONE choice Create-a-Song asks for. Tapping a style
@@ -685,30 +663,6 @@ extension GemmaPersona {
             music engine that reads a style caption and structured \
             lyrics — write ONLY in the exact output format you are \
             asked for, with no explanations and no extra text.
-            """
-    }
-
-    /// The small tier's prompt for a style: the same mood/theme
-    /// rotation, a fraction of the words, and the STYLE line
-    /// pre-filled from the style's own tags so the model's whole
-    /// job is a title and eight lines.
-    static func simplePrompt(style: SongStyle, variation: Int) -> String {
-        let mood = style.moods[abs(variation) % style.moods.count]
-        let theme = style.themes[abs(variation * 5 + 3) % style.themes.count]
-        return """
-            Write one short \(style.name) song about \(theme). Mood: \(mood).
-
-            Answer in EXACTLY this format — the labels TITLE:, STYLE: \
-            and LYRICS: must appear, spelled like that, and nothing \
-            else may be written:
-
-            TITLE: a short name for the song
-            STYLE: \(style.captionTags)
-            LYRICS:
-            [Verse]
-            four short lines
-            [Chorus]
-            four short lines
             """
     }
 

@@ -245,22 +245,17 @@ final class GemmaSongwriter: @unchecked Sendable {
             return tapCount
         }
         let temperature: Float = [0.85, 0.95, 1.0][variation % 3]
-        // Build 19: the small tier (the 270M on iPhones) gets the
-        // simplified contract — its first on-device answer died
-        // at the parse sub-step against the full one (Build 18's
-        // surfaced failure). The 1B path is byte-identical to
-        // before. Both tiers parse with the picked style's tags
-        // as the salvage caption fallback.
-        let smallTier = GemmaBundle.isSmallTier
-        let prompt = smallTier
-            ? GemmaPersona.simplePrompt(style: style, variation: variation)
-            : GemmaPersona.prompt(style: style, variation: variation)
-        let instructions = smallTier
-            ? GemmaPersona.simpleInstructions
-            : GemmaPersona.instructions(for: style)
-        let repairPrompt = smallTier
-            ? GemmaPersona.simpleRepairPrompt
-            : GemmaPersona.repairPrompt
+        // Build 20: EVERY device writes with the 1B against the
+        // standard contract — the prompt / instructions / repair
+        // prompt below are the pre-Build 17 1B path, byte-identical.
+        // Build 19's small-tier branch (the simplified contract
+        // for the 270M on iPhones) is removed with the 270M
+        // itself: there is no tier left to select it. The parser's
+        // salvage pass still sits behind the strict pass, and the
+        // picked style's tags remain the salvage caption fallback.
+        let prompt = GemmaPersona.prompt(style: style, variation: variation)
+        let instructions = GemmaPersona.instructions(for: style)
+        let repairPrompt = GemmaPersona.repairPrompt
 
         let started = Date()
         let sampler = PeakSampler()

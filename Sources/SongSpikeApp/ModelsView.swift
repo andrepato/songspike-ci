@@ -282,7 +282,9 @@ struct ModelsView: View {
                 // button: the only start was a side effect of the
                 // first Create tap. Build 17: no capability
                 // branch (gate gone); the size is the active
-                // spec's (270M on iPhone, 1B on iPad).
+                // spec's. Build 20: the active spec is the 1B on
+                // every device (Builds 17–19 showed the 270M's
+                // size on iPhones).
                 Text("Not downloaded yet (\(GemmaBundle.sizeShortLabel))")
                     .font(.footnote)
                     .foregroundStyle(.secondary)

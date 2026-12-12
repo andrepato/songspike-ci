@@ -527,9 +527,10 @@ struct PendingWaitPresentation: Equatable, Sendable {
             // waits, saved, until the model is ready and the
             // user says "Make it now".
             // Build 17: the size is the ACTIVE writing model's
-            // (iPhone's 270M is about 0.2 GB; the 1B is about
-            // 0.8 GB) — passed in by the view model, which owns
-            // the device-dependent catalogue.
+            // — passed in by the view model, which owns the
+            // catalogue. Build 20: the catalogue is the 1B on
+            // every device again (about 0.8 GB); Builds 17–19
+            // passed the 270M's "about 0.2 GB" on iPhones.
             detail = "The writing model (\(writingModelSizeLabel)) is part of setup — "
                 + "it downloads from the Models tab, and Create never starts it. "
                 + "Your \(styleName) song stays saved here until it's ready."

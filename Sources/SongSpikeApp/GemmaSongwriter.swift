@@ -245,7 +245,22 @@ final class GemmaSongwriter: @unchecked Sendable {
             return tapCount
         }
         let temperature: Float = [0.85, 0.95, 1.0][variation % 3]
-        let prompt = GemmaPersona.prompt(style: style, variation: variation)
+        // Build 19: the small tier (the 270M on iPhones) gets the
+        // simplified contract — its first on-device answer died
+        // at the parse sub-step against the full one (Build 18's
+        // surfaced failure). The 1B path is byte-identical to
+        // before. Both tiers parse with the picked style's tags
+        // as the salvage caption fallback.
+        let smallTier = GemmaBundle.isSmallTier
+        let prompt = smallTier
+            ? GemmaPersona.simplePrompt(style: style, variation: variation)
+            : GemmaPersona.prompt(style: style, variation: variation)
+        let instructions = smallTier
+            ? GemmaPersona.simpleInstructions
+            : GemmaPersona.instructions(for: style)
+        let repairPrompt = smallTier
+            ? GemmaPersona.simpleRepairPrompt
+            : GemmaPersona.repairPrompt
 
         let started = Date()
         let sampler = PeakSampler()
@@ -255,7 +270,9 @@ final class GemmaSongwriter: @unchecked Sendable {
         do {
             let song = try await Self.generate(
                 prompt: prompt,
-                instructions: GemmaPersona.instructions(for: style),
+                instructions: instructions,
+                repairPrompt: repairPrompt,
+                fallbackCaption: style.captionTags,
                 temperature: temperature,
                 documentsDirectory: documentsDirectory,
                 cancellation: cancellation,
@@ -351,7 +368,10 @@ final class GemmaSongwriter: @unchecked Sendable {
     }
 
     /// Build 18: where an unparseable answer is preserved.
-    static let rawOutputFileName = "gemma-last-output.txt"
+    /// Build 19: EVERY run's raw answers are preserved (the
+    /// store owns the format now) — André: "Change the app so
+    /// we can see what the model wrote."
+    static let rawOutputFileName = RawWritingOutput.fileName
 
     // MARK: - Engine
 
@@ -386,6 +406,8 @@ final class GemmaSongwriter: @unchecked Sendable {
     private static func generate(
         prompt: String,
         instructions: String,
+        repairPrompt: String,
+        fallbackCaption: String,
         temperature: Float,
         documentsDirectory: URL,
         cancellation: CancellationFlag,
@@ -403,6 +425,8 @@ final class GemmaSongwriter: @unchecked Sendable {
                     try await generateProtected(
                         prompt: prompt,
                         instructions: instructions,
+                        repairPrompt: repairPrompt,
+                        fallbackCaption: fallbackCaption,
                         temperature: temperature,
                         documentsDirectory: documentsDirectory,
                         cancellation: cancellation,
@@ -430,6 +454,8 @@ final class GemmaSongwriter: @unchecked Sendable {
     private static func generateProtected(
         prompt: String,
         instructions: String,
+        repairPrompt: String,
+        fallbackCaption: String,
         temperature: Float,
         documentsDirectory: URL,
         cancellation: CancellationFlag,
@@ -483,27 +509,45 @@ final class GemmaSongwriter: @unchecked Sendable {
             let first = try await attempt(prompt)
             samplePeak()
             substep.set("parse")
-            if let song = SongParser.parse(first) {
+            if let song = SongParser.parse(first, fallbackCaption: fallbackCaption) {
+                // Build 19: the raw words are saved on success
+                // too — they pair with the created song in
+                // Diagnostics ("What the model wrote").
+                RawWritingOutput.save(
+                    documentsDirectory: documentsDirectory,
+                    date: Date(),
+                    modelDisplayName: GemmaBundle.displayName,
+                    outcome: "completed",
+                    attempts: [first])
                 return song
             }
             // One repair retry with the format enforced, then
             // give up plainly — garbage never reaches ACE-Step.
             substep.set("generate")
-            let second = try await attempt(prompt + "\n\n" + GemmaPersona.repairPrompt)
+            let second = try await attempt(prompt + "\n\n" + repairPrompt)
             samplePeak()
             substep.set("parse")
-            if let song = SongParser.parse(second) {
+            if let song = SongParser.parse(second, fallbackCaption: fallbackCaption) {
+                RawWritingOutput.save(
+                    documentsDirectory: documentsDirectory,
+                    date: Date(),
+                    modelDisplayName: GemmaBundle.displayName,
+                    outcome: "completed (second attempt)",
+                    attempts: [first, second])
                 return song
             }
             // Build 18: preserve BOTH raw answers before
             // throwing — an unparseable-output failure is only
             // diagnosable from the text the model actually
             // produced, and through Build 17 it was discarded.
-            let raw = "=== attempt 1 (\(first.count) chars) ===\n\(first)\n\n"
-                + "=== attempt 2 (\(second.count) chars) ===\n\(second)\n"
-            try? raw.write(
-                to: documentsDirectory.appendingPathComponent(Self.rawOutputFileName),
-                atomically: true, encoding: .utf8)
+            // Build 19: same file, via the shared store (header
+            // added; the attempt sections are unchanged).
+            RawWritingOutput.save(
+                documentsDirectory: documentsDirectory,
+                date: Date(),
+                modelDisplayName: GemmaBundle.displayName,
+                outcome: "could not be read as a song",
+                attempts: [first, second])
             throw GemmaWriterError.unparseableOutput
         }
     }
@@ -534,6 +578,8 @@ final class GemmaSongwriter: @unchecked Sendable {
     private static func generate(
         prompt: String,
         instructions: String,
+        repairPrompt: String,
+        fallbackCaption: String,
         temperature: Float,
         documentsDirectory: URL,
         cancellation: CancellationFlag,

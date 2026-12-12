@@ -25,14 +25,35 @@ struct WrittenSong: Sendable, Equatable {
 ///
 /// Real model output drifts: markdown bold around the labels, code
 /// fences, a preamble sentence, "Caption:" instead of "Style:",
-/// lowercase labels. All of that is tolerated. What is NOT tolerated
-/// is a missing piece — a song without a title, without a style, or
-/// whose lyrics carry no [Section] marker is rejected (nil), so the
-/// caller can retry once with a repair prompt instead of feeding
-/// garbage to ACE-Step.
+/// lowercase labels. All of that is tolerated by the strict pass.
+/// What the strict pass does NOT tolerate is a missing piece — a
+/// song without a title, without a style, or whose lyrics carry
+/// no [Section] marker is rejected (nil), so the caller can retry
+/// once with a repair prompt instead of feeding garbage to
+/// ACE-Step.
+///
+/// Build 19: a SALVAGE pass runs when the strict pass rejects.
+/// André's first 270M run (Build 18, 2026-12-12) died exactly
+/// here — the model loaded and generated fine, then its answer
+/// "could not be read as a song": a 270M rarely holds the full
+/// TITLE:/STYLE:/LYRICS: contract (labels drift or vanish, the
+/// LYRICS: header goes missing, sections arrive unmarked). The
+/// salvage pass accepts the looser shapes a small model actually
+/// emits — more label spellings and separators, a title on its
+/// own first line, lyrics with no LYRICS: header and no section
+/// markers — and falls back to the picked style's own caption
+/// tags when no STYLE line survives. It still refuses output
+/// with no findable title or too little lyric text: genuinely
+/// empty or song-free output fails, with the raw text preserved
+/// by the caller as the evidence.
 enum SongParser {
 
-    static func parse(_ raw: String) -> WrittenSong? {
+    static func parse(_ raw: String, fallbackCaption: String? = nil) -> WrittenSong? {
+        if let strict = parseStrict(raw) { return strict }
+        return salvage(raw, fallbackCaption: fallbackCaption)
+    }
+
+    private static func parseStrict(_ raw: String) -> WrittenSong? {
         // Strip code fences and normalise line endings.
         var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
         text = text.replacingOccurrences(of: "```", with: "")
@@ -99,6 +120,187 @@ enum SongParser {
             title: cleanTitle,
             caption: cleanCaption,
             lyrics: cleanedLyrics)
+    }
+
+    // MARK: - Salvage pass (Build 19)
+
+    /// The looser second pass for small-model output. Every rule
+    /// here answers a concrete 270M drift shape; the guards at
+    /// the end are what keep "salvage" from becoming "accept
+    /// anything": a findable title and at least three real lyric
+    /// lines totalling ≥ 40 cleaned characters are still
+    /// required, so an apology, an empty answer or a format
+    /// lecture still fails — and the caller keeps the raw text
+    /// as the failure's evidence.
+    private static func salvage(_ raw: String, fallbackCaption: String?) -> WrittenSong? {
+        var text = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        text = text.replacingOccurrences(of: "```", with: "")
+        let lines = text.components(separatedBy: "\n")
+
+        // The same label cleaning the strict pass applies.
+        func cleaned(_ line: String) -> String {
+            line.replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "#> \t"))
+        }
+
+        var title: String?
+        var titleIndex: Int?
+        var caption: String?
+        var captionIndex: Int?
+        var lyricsIndex: Int?
+
+        for (index, rawLine) in lines.enumerated() {
+            let line = cleaned(rawLine)
+            let lower = line.lowercased()
+            if lyricsIndex == nil,
+               lower.hasPrefix("lyrics:") || lower == "lyrics" {
+                lyricsIndex = index
+                continue
+            }
+            if title == nil,
+               let value = labelledValueLoose(line, labels: ["title", "song title"]) {
+                title = value
+                titleIndex = index
+                continue
+            }
+            // "TITLE:" alone on its line, value on the next
+            // non-empty line — a small-model habit.
+            if title == nil,
+               ["title:", "title", "song title:", "song title"].contains(lower) {
+                if let nextIndex = lines[(index + 1)...].firstIndex(where: {
+                    !cleaned($0).isEmpty
+                }) {
+                    title = cleaned(lines[nextIndex])
+                    titleIndex = nextIndex
+                }
+                continue
+            }
+            if caption == nil,
+               let value = labelledValue(line, labels: [
+                   "style", "caption", "tags", "style/tags", "style / tags",
+                   "genre", "style tags",
+               ]) {
+                caption = value
+                captionIndex = index
+                continue
+            }
+            if caption == nil,
+               ["style:", "style", "caption:", "caption",
+                "genre:", "genre", "tags:", "tags"].contains(lower) {
+                if let nextIndex = lines[(index + 1)...].firstIndex(where: {
+                    !cleaned($0).isEmpty
+                }) {
+                    caption = cleaned(lines[nextIndex])
+                    captionIndex = nextIndex
+                }
+                continue
+            }
+        }
+
+        // Title, second chance: a markdown heading, or the first
+        // content line standing alone as the title (no label at
+        // all — the commonest 270M shape).
+        if title == nil {
+            for (index, rawLine) in lines.enumerated() {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty else { continue }
+                // A chatty preamble line ("Here is your song!")
+                // is not a title — keep looking past it.
+                let lowered = trimmed.lowercased()
+                if lowered.hasPrefix("here is") || lowered.hasPrefix("here's")
+                    || lowered.hasPrefix("this is") {
+                    continue
+                }
+                if trimmed.hasPrefix("#") {
+                    let heading = trimmed.trimmingCharacters(
+                        in: CharacterSet(charactersIn: "# \t"))
+                    if !heading.isEmpty, heading.count <= 80 {
+                        title = heading
+                        titleIndex = index
+                    }
+                } else if trimmed.count <= 80,
+                          !trimmed.hasSuffix(":"),
+                          canonicalMarker(trimmed) == nil,
+                          !trimmed.hasPrefix("[") {
+                    let following = lines[(index + 1)...].filter {
+                        !cleaned($0).isEmpty
+                    }
+                    if following.count >= 3 {
+                        title = trimmed
+                        titleIndex = index
+                    }
+                }
+                break
+            }
+        }
+
+        guard let foundTitle = title else { return nil }
+        let cleanTitle = foundTitle
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'“” "))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, cleanTitle.count <= 120 else { return nil }
+
+        // Caption: a surviving STYLE-ish line, else the picked
+        // style's own tags (the songwriter passes them) — the
+        // caption ACE-Step performs is then the style the user
+        // actually chose, never an invention.
+        let cleanCaption: String
+        if let caption, caption.trimmingCharacters(in: .whitespaces).count >= 10 {
+            cleanCaption = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let fallbackCaption,
+                  !fallbackCaption.trimmingCharacters(in: .whitespaces).isEmpty {
+            cleanCaption = fallbackCaption.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            return nil
+        }
+
+        // Lyrics body: after the LYRICS: header when there is
+        // one; otherwise everything after the later of the title
+        // / caption lines (the header block), so a preamble or
+        // the labels themselves are never sung.
+        let bodyLines: [String]
+        if let lyricsIndex {
+            bodyLines = Array(lines[(lyricsIndex + 1)...])
+        } else {
+            let headerEnd = max(titleIndex ?? -1, captionIndex ?? -1)
+            bodyLines = headerEnd >= 0
+                ? Array(lines[(headerEnd + 1)...])
+                : lines
+        }
+        var cleanedLyrics = Self.cleanLyrics(bodyLines.joined(separator: "\n"))
+        // No section markers survived (or none were written):
+        // the lines still sing — ACE-Step takes a single Verse.
+        if cleanedLyrics.range(of: #"\[.+?\]"#, options: .regularExpression) == nil {
+            cleanedLyrics = "[Verse]\n" + cleanedLyrics
+        }
+        let lyricLineCount = cleanedLyrics.components(separatedBy: "\n")
+            .filter { canonicalMarker($0) == nil && !$0.isEmpty }
+            .count
+        guard cleanedLyrics.count >= 40, lyricLineCount >= 3 else { return nil }
+
+        return WrittenSong(
+            title: cleanTitle,
+            caption: cleanCaption,
+            lyrics: cleanedLyrics)
+    }
+
+    /// `labelledValue` with the separators a small model drifts
+    /// to: "Title — X", "Title – X", "Title - X", "Title = X"
+    /// alongside the colon form.
+    private static func labelledValueLoose(_ line: String, labels: [String]) -> String? {
+        if let value = labelledValue(line, labels: labels) { return value }
+        let lower = line.lowercased()
+        for label in labels {
+            for separator in [" — ", " – ", " - ", " = "] {
+                if lower.hasPrefix(label + separator) {
+                    let value = String(line.dropFirst(label.count + separator.count))
+                        .trimmingCharacters(in: .whitespaces)
+                    return value.isEmpty ? nil : value
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - Lyric hygiene (Build 12)
@@ -282,6 +484,32 @@ enum GemmaPersona {
         [Chorus]
         <lines>
         """
+
+    // MARK: - Small-tier contract (Build 19)
+
+    /// The 270M's contract, deliberately the simplest one it can
+    /// hold: three labels, two sections, eight lines, the STYLE
+    /// line's content GIVEN (copied, not composed — composing a
+    /// tag list is where the small model's answers wandered).
+    /// André's first 270M run died at the parse sub-step against
+    /// the full contract above; the 1B keeps that contract
+    /// unchanged, and the parser's salvage pass sits behind both.
+    static let simpleInstructions = """
+        You write very short songs. You always answer in the exact \
+        format you are shown, with no other words before or after.
+        """
+
+    static let simpleRepairPrompt = """
+        That could not be read. Write the song again, only like this:
+
+        TITLE: the song's name
+        STYLE: the style words, copied from the request
+        LYRICS:
+        [Verse]
+        four short lines
+        [Chorus]
+        four short lines
+        """
 }
 
 /// Build 10: the ONE choice Create-a-Song asks for. Tapping a style
@@ -457,6 +685,30 @@ extension GemmaPersona {
             music engine that reads a style caption and structured \
             lyrics — write ONLY in the exact output format you are \
             asked for, with no explanations and no extra text.
+            """
+    }
+
+    /// The small tier's prompt for a style: the same mood/theme
+    /// rotation, a fraction of the words, and the STYLE line
+    /// pre-filled from the style's own tags so the model's whole
+    /// job is a title and eight lines.
+    static func simplePrompt(style: SongStyle, variation: Int) -> String {
+        let mood = style.moods[abs(variation) % style.moods.count]
+        let theme = style.themes[abs(variation * 5 + 3) % style.themes.count]
+        return """
+            Write one short \(style.name) song about \(theme). Mood: \(mood).
+
+            Answer in EXACTLY this format — the labels TITLE:, STYLE: \
+            and LYRICS: must appear, spelled like that, and nothing \
+            else may be written:
+
+            TITLE: a short name for the song
+            STYLE: \(style.captionTags)
+            LYRICS:
+            [Verse]
+            four short lines
+            [Chorus]
+            four short lines
             """
     }
 

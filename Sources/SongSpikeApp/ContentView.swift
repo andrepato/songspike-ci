@@ -38,6 +38,71 @@ struct ContentView: View {
     }
 }
 
+/// Build 19: the one share path every share button uses —
+/// a value built AT TAP TIME (after the caller re-validated the
+/// file), presented as a `.sheet(item:)` from the screen the user
+/// is actually looking at. It replaces `ShareLink(item:)` over a
+/// bare file URL, the mechanism behind André's "none of the blue
+/// buttons to share stuff work" on Build 18: a bare sandbox URL
+/// is shared as a link to a path other apps cannot open, and the
+/// file list behind it was computed when the screen appeared,
+/// never re-checked at the tap.
+struct ShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+    let subject: String
+}
+
+/// Vends ONE on-disk file to the activity sheet as the file
+/// itself (name + contents via the URL), with a subject line —
+/// the classic item-source contract, so Copy / Mail / Files /
+/// AirDrop all receive something they can act on.
+final class FileActivityItemSource: NSObject, UIActivityItemSource {
+    private let url: URL
+    private let subjectText: String
+
+    init(url: URL, subject: String) {
+        self.url = url
+        self.subjectText = subject
+    }
+
+    func activityViewControllerPlaceholderItem(
+        _ activityViewController: UIActivityViewController
+    ) -> Any {
+        url
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        url
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        subjectForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        subjectText
+    }
+}
+
+/// UIActivityViewController behind a SwiftUI sheet — presented
+/// from the active screen's hierarchy by construction.
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let item: ShareItem
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(
+            activityItems: [FileActivityItemSource(url: item.url, subject: item.subject)],
+            applicationActivities: nil)
+    }
+
+    func updateUIViewController(
+        _ uiViewController: UIActivityViewController, context: Context
+    ) {}
+}
+
 /// Shared plain-language warning banner (Low Power Mode, thermal,
 /// low storage) shown above the action areas — RenderSpike's
 /// WarningsBanner, with the same three PreflightWarnings checks.

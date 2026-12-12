@@ -172,6 +172,14 @@ enum GemmaBundle {
         DeviceInfo.modelIdentifier.hasPrefix("iPhone") ? phoneSpec : padSpec
     }
 
+    /// Build 19: whether this device writes with the small tier
+    /// (the 270M) — the songwriter gives it the simplified prompt
+    /// contract, because the full contract is what its first
+    /// on-device answer failed to hold (Build 18's parse failure).
+    static var isSmallTier: Bool {
+        current.folderName == phoneSpec.folderName
+    }
+
     // The active spec, forwarded — every existing call site
     // (downloader, songwriter, view model, views) reads these.
     static var repoID: String { current.repoID }

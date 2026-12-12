@@ -140,6 +140,10 @@ private struct SongDetailView: View {
     @Environment(\.dismiss) private var dismiss
     let song: GenerationViewModel.CreatedSong
     @State private var showDeleteConfirm = false
+    /// Build 19: the shared tap-validated share path (the
+    /// per-song ShareLink was the same dead bare-URL mechanism
+    /// as the Diagnostics one).
+    @State private var shareItem: ShareItem?
 
     var body: some View {
         List {
@@ -165,7 +169,11 @@ private struct SongDetailView: View {
                 meta("File", song.url.lastPathComponent)
             }
             Section {
-                ShareLink(item: song.url) {
+                Button {
+                    if DiagnosticsFileCatalog.isShareable(song.url) {
+                        shareItem = ShareItem(url: song.url, subject: song.displayTitle)
+                    }
+                } label: {
                     Label("Share", systemImage: "square.and.arrow.up")
                 }
                 Button(role: .destructive) {
@@ -174,6 +182,9 @@ private struct SongDetailView: View {
                     Label("Delete", systemImage: "trash")
                 }
             }
+        }
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(item: item)
         }
         .navigationTitle(song.displayTitle)
         .navigationBarTitleDisplayMode(.inline)

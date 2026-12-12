@@ -27,16 +27,24 @@ struct CreateView: View {
     /// elapsed agree.
     @State private var runStartedAt: Date?
     /// Build 13: diagnostics files that actually exist on disk
-    /// (checked on appear) — ShareLinks are offered only for
-    /// records the code has really produced.
-    @State private var diagnosticsFiles: [DiagnosticsFile] = []
-
-    private struct DiagnosticsFile: Identifiable {
-        var id: String { url.lastPathComponent }
-        let url: URL
-        let label: String
-        let caption: String
-    }
+    /// (checked on appear) — share buttons are offered only for
+    /// records the code has really produced. Build 19: the list
+    /// comes from the shared catalogue (DiagnosticsShare.swift),
+    /// entries carry their byte count, and every tap re-validates
+    /// the file before the sheet is built.
+    @State private var diagnosticsFiles: [DiagnosticsFileEntry] = []
+    /// Build 19: the share sheet's item, built at tap time.
+    @State private var shareItem: ShareItem?
+    /// Build 19: "Copy diagnostics" feedback — the label flips
+    /// to "Copied ✓" briefly, so a working copy is visible, not
+    /// a silent tap (André's Build 18 complaint).
+    @State private var diagnosticsCopied = false
+    /// Build 19: when a tapped share target is no longer on
+    /// disk, the section says so here instead of doing nothing.
+    @State private var shareUnavailableNote: String?
+    /// Build 19: the writing model's latest raw words, loaded
+    /// from disk (cold-launch safe) — "What the model wrote".
+    @State private var rawOutput: RawWritingOutput?
 
     var body: some View {
         NavigationStack {
@@ -68,6 +76,9 @@ struct CreateView: View {
             .sheet(isPresented: $showingStylePicker) {
                 stylePickerSheet
             }
+            .sheet(item: $shareItem) { item in
+                ActivityShareSheet(item: item)
+            }
             .onAppear { refreshDiagnosticsFiles() }
             .onChange(of: viewModel.isCreatingSong) { _, creating in
                 updateRunAnchor(active: creating || viewModel.isGenerating)
@@ -90,28 +101,54 @@ struct CreateView: View {
 
     private func refreshDiagnosticsFiles() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let candidates: [(file: String, label: String, caption: String)] = [
-            ("launch.json", "Share launch record",
-             "The launch record: this device's per-app memory limit and the footprint at launch."),
-            ("runs.csv", "Share run measurements",
-             "One row per generation: stage reached, timings, memory against the limit, and the outcome — the evidence for a failed or killed run."),
-            ("metrickit-diagnostics.jsonl", "Share MetricKit diagnostics",
-             "The system's own diagnostics payloads (kills, crashes, hangs) as delivered by MetricKit."),
-            ("download-deaths.jsonl", "Share download-death record",
-             "Processes that died mid-download, with the download state they left behind."),
-            ("mlx-last-error.txt", "Share last engine error",
-             "The first MLX error of the most recent failed generation, recorded the moment it fired."),
-            ("failure-diagnostics.jsonl", "Share failure diagnostics",
-             "Every recorded failure with its concrete reason: the stage and sub-step reached, the full error, and the model files' state on disk."),
-            ("gemma-writing-log.jsonl", "Share writing log",
-             "One line per writing run: model, wall time, peak memory, outcome — and, for a failure, the sub-step and error."),
-            ("gemma-last-output.txt", "Share last raw writing output",
-             "The writing model's raw answers when they could not be read as a song — the evidence for a parse failure."),
-        ]
-        diagnosticsFiles = candidates.compactMap { candidate in
-            let url = documents.appendingPathComponent(candidate.file)
-            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-            return DiagnosticsFile(url: url, label: candidate.label, caption: candidate.caption)
+        diagnosticsFiles = DiagnosticsFileCatalog.available(in: documents)
+        rawOutput = RawWritingOutput.load(documentsDirectory: documents)
+    }
+
+    /// Build 19: a share tap NEVER trusts the list it was
+    /// rendered from — the file is re-validated at tap time
+    /// (exists, non-empty). Shareable → the sheet item is built
+    /// and presented from this screen. Not shareable → the list
+    /// refreshes and the section says what happened, in words,
+    /// instead of the tap dying silently (the Build 18 defect).
+    private func presentShare(url: URL, label: String) {
+        if DiagnosticsFileCatalog.isShareable(url) {
+            shareItem = ShareItem(url: url, subject: label)
+        } else {
+            shareUnavailableNote = "\(label) — that record is no longer on disk. "
+                + "The list below has been refreshed to what exists now."
+            refreshDiagnosticsFiles()
+        }
+    }
+
+    /// Build 19: the copy that actually copies diagnostics —
+    /// the assembled text (failure record + current state +
+    /// measurement row + the model's raw words) goes on the
+    /// clipboard at tap time, and the button says "Copied ✓"
+    /// while it stands. Through Build 18 the section's only
+    /// copy button copied a one-line measurement row.
+    private func copyDiagnostics() {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let text = DiagnosticsText.assemble(
+            date: Date(),
+            appBuild: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?",
+            deviceModel: DeviceInfo.modelIdentifier,
+            osVersion: DeviceInfo.osVersion,
+            failure: viewModel.lastFailure
+                ?? FailureDiagnostics.latest(documentsDirectory: documents),
+            stageLabel: viewModel.stageLabel,
+            liveMemoryMB: viewModel.liveMemoryMB,
+            peakMemoryMB: viewModel.peakMemoryMB,
+            availableMemoryMB: viewModel.availableMemoryMB,
+            thermalStateName: DeviceInfo.thermalStateName(ProcessInfo.processInfo.thermalState),
+            measurementRow: viewModel.lastMeasurementRow,
+            rawOutput: rawOutput
+                ?? RawWritingOutput.load(documentsDirectory: documents))
+        UIPasteboard.general.string = text
+        diagnosticsCopied = true
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            diagnosticsCopied = false
         }
     }
 
@@ -422,10 +459,20 @@ struct CreateView: View {
                     player.togglePlayPause()
                 }
                 if let url = viewModel.lastOutputURL {
-                    ShareLink(item: url) {
+                    // Build 19: same tap-validated share path as
+                    // Diagnostics — ShareLink over a bare file URL
+                    // was the dead mechanism.
+                    Button {
+                        presentShare(url: url, label: "Export WAV")
+                    } label: {
                         Label("Export WAV", systemImage: "square.and.arrow.up")
                     }
                 }
+            }
+            if let shareUnavailableNote {
+                Text(shareUnavailableNote)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
             if viewModel.lastMeasurementRow != nil {
                 Button("Copy measurement row") {
@@ -483,6 +530,14 @@ struct CreateView: View {
                         .textSelection(.enabled)
                 }
                 .font(.footnote)
+                if failure.rawOutputFile != nil {
+                    // Build 19 (André: "Change the app so we can
+                    // see what the model wrote"): a parse failure
+                    // offers the raw words right here, at the
+                    // point of failure — not only as a share file
+                    // further down.
+                    rawOutputDisclosure
+                }
             }
             if let interruptedDownloadNotes = viewModel.interruptedDownloadNotes {
                 // Build 10: the previous process died during a
@@ -508,10 +563,23 @@ struct CreateView: View {
                 Text(row)
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
-                Button("Copy measurement row") {
-                    UIPasteboard.general.string = row
-                }
             }
+            // Build 19: the section's copy control — the FULL
+            // diagnostics text (failure record, current state,
+            // the measurement row when there is one, and the
+            // model's raw words), assembled at tap time, with
+            // visible "Copied ✓" confirmation. This replaces the
+            // Diagnostics "Copy measurement row" button, whose
+            // one-line performance row was the only thing any
+            // copy button in the app ever copied.
+            Button {
+                copyDiagnostics()
+            } label: {
+                Label(
+                    diagnosticsCopied ? "Copied ✓" : "Copy diagnostics",
+                    systemImage: diagnosticsCopied ? "checkmark" : "doc.on.doc")
+            }
+            rawOutputDisclosure
             // Raw run readouts (Build 12's Run section numbers):
             // stage, memory live/peak/available, thermal — kept
             // for diagnosis, out of the song flow.
@@ -523,12 +591,25 @@ struct CreateView: View {
                 "Thermal",
                 value: DeviceInfo.thermalStateName(ProcessInfo.processInfo.thermalState)
             )
+            if let shareUnavailableNote {
+                Text(shareUnavailableNote)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             if diagnosticsFiles.isEmpty {
                 Text("No diagnostics records yet — the launch record and run measurements appear here after the first download or run. After a failed run, share these files back for diagnosis.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 ForEach(diagnosticsFiles) { file in
-                    ShareLink(item: file.url) {
+                    // Build 19: a Button, not a ShareLink — the
+                    // tap re-validates the file, then presents
+                    // the sheet with the file itself (see
+                    // presentShare). A record that vanished since
+                    // the list was built refreshes the list and
+                    // explains itself above, never a dead tap.
+                    Button {
+                        presentShare(url: file.url, label: file.label)
+                    } label: {
                         Label(file.label, systemImage: "square.and.arrow.up")
                     }
                     Text(file.caption)
@@ -536,5 +617,35 @@ struct CreateView: View {
                 }
             }
         }
+    }
+
+    /// Build 19 (André: "Change the app so we can see what the
+    /// model wrote"): the writing model's latest raw output, in
+    /// the app — loaded from disk, so it is here from a cold
+    /// launch, after successes as well as parse failures (the
+    /// songwriter saves every run's words since Build 19). The
+    /// same disclosure is offered inside the Last failure block
+    /// for a parse failure. No saved output yet → a plain
+    /// sentence saying so, never an empty dead section.
+    private var rawOutputDisclosure: some View {
+        DisclosureGroup("What the model wrote") {
+            if let rawOutput {
+                Text(rawOutput.provenanceLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(Array(rawOutput.attempts.enumerated()), id: \.offset) { attempt in
+                    Text("Attempt \(attempt.offset + 1)")
+                        .font(.caption.bold())
+                    Text(attempt.element)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            } else {
+                Text("Nothing saved yet — the writing model's raw words appear here after the next song is written, whether the answer can be read as a song or not.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.footnote)
     }
 }

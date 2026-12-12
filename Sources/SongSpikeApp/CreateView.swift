@@ -101,6 +101,12 @@ struct CreateView: View {
              "Processes that died mid-download, with the download state they left behind."),
             ("mlx-last-error.txt", "Share last engine error",
              "The first MLX error of the most recent failed generation, recorded the moment it fired."),
+            ("failure-diagnostics.jsonl", "Share failure diagnostics",
+             "Every recorded failure with its concrete reason: the stage and sub-step reached, the full error, and the model files' state on disk."),
+            ("gemma-writing-log.jsonl", "Share writing log",
+             "One line per writing run: model, wall time, peak memory, outcome — and, for a failure, the sub-step and error."),
+            ("gemma-last-output.txt", "Share last raw writing output",
+             "The writing model's raw answers when they could not be read as a song — the evidence for a parse failure."),
         ]
         diagnosticsFiles = candidates.compactMap { candidate in
             let url = documents.appendingPathComponent(candidate.file)
@@ -453,6 +459,30 @@ struct CreateView: View {
                 Text(killedRunNotes)
                     .font(.footnote)
                     .foregroundStyle(.red)
+            }
+            if let failure = viewModel.lastFailure {
+                // Build 18 (André's order, 2026-12-12: "If there
+                // is not enough add diagnostics feature"): the
+                // last failure's CONCRETE reason — through
+                // Build 17 this section showed only Stage =
+                // Failed and memory numbers while the songwriter
+                // discarded the actual error. One-line summary
+                // visible; the full record (error, sub-step,
+                // per-file state, memory, device) behind the
+                // disclosure, and the same record is shareable
+                // below as failure-diagnostics.jsonl.
+                Text("Last failure")
+                    .font(.footnote.bold())
+                Text(failure.oneLine)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                DisclosureGroup("Failure detail") {
+                    Text(failure.detailText)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                .font(.footnote)
             }
             if let interruptedDownloadNotes = viewModel.interruptedDownloadNotes {
                 // Build 10: the previous process died during a

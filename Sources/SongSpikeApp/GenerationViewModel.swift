@@ -195,6 +195,13 @@ final class GenerationViewModel: ObservableObject {
     /// persisted state at init; also recorded to
     /// Documents/download-deaths.jsonl.
     @Published private(set) var interruptedDownloadNotes: String?
+    /// Build 18: the most recent failure's concrete record —
+    /// persisted by the failing step (FailureDiagnostics) and
+    /// read back here, so the Diagnostics section shows the
+    /// actual reason (error, sub-step reached, model file
+    /// state), not just "Failed". Loaded at launch too: the
+    /// record survives the relaunch a failure often forces.
+    @Published private(set) var lastFailure: FailureRecord?
 
     let durationChoices = [30, 60, 180]
 
@@ -479,6 +486,10 @@ final class GenerationViewModel: ObservableObject {
         refreshModelsReady()
         refreshCreatedSongs()
         refreshFreeSpace()
+        // Build 18: surface the last recorded failure (if any)
+        // in Diagnostics from the first frame — it persists on
+        // disk across the relaunch a failure can force.
+        lastFailure = FailureDiagnostics.latest(documentsDirectory: documentsDirectory)
         print(String(format: "SongSpike launch: footprint %.0f MB, available %.0f MB, per-app limit ≈ %.0f MB",
                      liveMemoryMB, availableMemoryMB, limitMB))
         // Build 7: the same line persisted to Documents/launch.json —
@@ -1045,6 +1056,38 @@ final class GenerationViewModel: ObservableObject {
                 outcome = "failed"
                 notes = "\(error)"
                 errorMessage = "\(error)"
+                // Build 18: the performing stage records a
+                // FailureRecord too (the writing stage's record
+                // was the reported gap; this keeps Diagnostics
+                // honest for whichever stage failed last). The
+                // bundle file inventory lives in the download
+                // plan, not a pinned catalogue, so the record
+                // carries no per-file inventory for this stage.
+                let nsError = error as NSError
+                FailureDiagnostics.record(
+                    FailureRecord(
+                        date: ISO8601DateFormatter().string(from: Date()),
+                        stage: "performing",
+                        substep: self.stageLabel,
+                        errorType: String(reflecting: type(of: error)),
+                        errorDomain: nsError.domain,
+                        errorCode: nsError.code,
+                        errorDescription: "\(error)",
+                        localizedDescription: error.localizedDescription,
+                        modelRepoID: ModelBundles.repos(for: tier).map(\.repoID).joined(separator: ", "),
+                        modelDisplayName: "ACE-Step (\(tier.rawValue) tier)",
+                        modelFolder: ModelBundles.modelsDirectory.lastPathComponent,
+                        downloadMarkerPresent: nil,
+                        files: [],
+                        mlxError: nil,
+                        rawOutputFile: nil,
+                        peakMemoryMB: self.peakMemoryMB,
+                        availableMemoryMB: self.availableMemoryMB,
+                        deviceModel: DeviceInfo.modelIdentifier,
+                        osVersion: DeviceInfo.osVersion,
+                        appBuild: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"),
+                    documentsDirectory: self.documentsDirectory)
+                self.lastFailure = FailureDiagnostics.latest(documentsDirectory: self.documentsDirectory)
                 // Build 4 safety net: a load failure that names the
                 // safetensors layer gets translated into the
                 // corrupted-file message + Repair, with the corrupt
@@ -1346,9 +1389,16 @@ final class GenerationViewModel: ObservableObject {
     /// Tears down a run whose writing step failed or was cancelled
     /// before the engine phase began. (Writing failures are also
     /// recorded in gemma-writing-log.jsonl by the songwriter.)
+    /// Build 18: on a real failure the songwriter has ALSO
+    /// persisted a FailureRecord — pull it into the published
+    /// state so the Diagnostics section shows the concrete
+    /// reason immediately, not after a relaunch.
     private func finishFailedChain(message: String?, started: Date) {
         ticker?.cancel()
         sampleMemory()
+        if message != nil {
+            lastFailure = FailureDiagnostics.latest(documentsDirectory: documentsDirectory)
+        }
         inProgress.finish()
         endBackgroundDrain()
         UIApplication.shared.isIdleTimerDisabled = false

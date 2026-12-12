@@ -65,10 +65,31 @@ enum GemmaWriterError: Error, CustomStringConvertible {
     }
 }
 
+/// Build 18: which sub-step of the writing phase is running —
+/// load, generate or parse — shared between the phase's steps
+/// and the failure recorder on a lock, the PeakSampler's shape.
+/// Before Build 18 a failure could not even say WHERE it died.
+final class WritingSubstep: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = "load"
+
+    func set(_ newValue: String) {
+        lock.withLock { value = newValue }
+    }
+
+    var current: String {
+        lock.withLock { value }
+    }
+}
+
 /// Build 9: one tap's writing run, appended to
 /// `Documents/gemma-writing-log.jsonl` — the same Documents run-log
 /// family as runs.csv / launch.json (model, prompt length, wall
 /// time, peak memory, outcome). One JSON object per line.
+/// Build 18: a failed run's line now also carries the sub-step
+/// reached and the error's full description — through Build 17
+/// the line said only `outcome: "failed"`, which is why the
+/// 270M's first on-device failure left no evidence at all.
 enum GemmaWritingLog {
     static func append(
         documentsDirectory: URL,
@@ -76,9 +97,11 @@ enum GemmaWritingLog {
         wallSeconds: Double,
         peakMemoryMB: Double,
         outcome: String,
-        title: String?
+        title: String?,
+        substep: String? = nil,
+        error: String? = nil
     ) {
-        let fields: [String: Any] = [
+        var fields: [String: Any] = [
             "date": ISO8601DateFormatter().string(from: Date()),
             "model": GemmaBundle.repoID,
             "modelDisplayName": GemmaBundle.displayName,
@@ -89,6 +112,8 @@ enum GemmaWritingLog {
             "outcome": outcome,
             "title": title ?? "",
         ]
+        if let substep { fields["substep"] = substep }
+        if let error { fields["error"] = error }
         guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
               var line = String(data: data, encoding: .utf8) else { return }
         line += "\n"
@@ -225,6 +250,7 @@ final class GemmaSongwriter: @unchecked Sendable {
         let started = Date()
         let sampler = PeakSampler()
         let samplePeak: @Sendable () -> Void = { sampler.sample() }
+        let substep = WritingSubstep()
 
         do {
             let song = try await Self.generate(
@@ -234,7 +260,8 @@ final class GemmaSongwriter: @unchecked Sendable {
                 documentsDirectory: documentsDirectory,
                 cancellation: cancellation,
                 stage: stage,
-                samplePeak: samplePeak)
+                samplePeak: samplePeak,
+                substep: substep)
             samplePeak()
             GemmaWritingLog.append(
                 documentsDirectory: documentsDirectory,
@@ -246,17 +273,85 @@ final class GemmaSongwriter: @unchecked Sendable {
             return song
         } catch {
             samplePeak()
-            let outcome = error is CancellationError ? "cancelled" : "failed"
+            let isCancel = error is CancellationError
             GemmaWritingLog.append(
                 documentsDirectory: documentsDirectory,
                 promptLength: prompt.count,
                 wallSeconds: Date().timeIntervalSince(started),
                 peakMemoryMB: sampler.peakMB,
-                outcome: outcome,
-                title: nil)
+                outcome: isCancel ? "cancelled" : "failed",
+                title: nil,
+                substep: substep.current,
+                error: isCancel ? nil : "\(error)")
+            // Build 18: a real failure also lands as a full
+            // FailureRecord (persisted, shown in Diagnostics,
+            // shareable) — the concrete reason, the sub-step
+            // reached, and the model files' state on disk. A
+            // cancel is the user's own act, not a failure.
+            if !isCancel {
+                Self.recordFailure(
+                    error: error,
+                    substep: substep.current,
+                    documentsDirectory: documentsDirectory,
+                    peakMemoryMB: sampler.peakMB)
+            }
             throw error
         }
     }
+
+    /// Build 18: builds and persists the FailureRecord for a
+    /// writing failure. The sub-step is refined for the
+    /// songwriter's own error cases (a "load: …" wrapper names
+    /// the load even if the tracker had already advanced).
+    private static func recordFailure(
+        error: Error,
+        substep: String,
+        documentsDirectory: URL,
+        peakMemoryMB: Double
+    ) {
+        var step = substep
+        if let writerError = error as? GemmaWriterError {
+            switch writerError {
+            case .notDownloaded: step = "preflight"
+            case .notEnoughMemory: step = "memory"
+            case .unparseableOutput: step = "parse"
+            case .writingFailed(let why): if why.hasPrefix("load:") { step = "load" }
+            }
+        }
+        let nsError = error as NSError
+        let directory = GemmaBundle.directory
+        let mlxError = try? String(
+            contentsOf: documentsDirectory.appendingPathComponent(GemmaErrorRecorder.fileName),
+            encoding: .utf8)
+        let record = FailureRecord(
+            date: ISO8601DateFormatter().string(from: Date()),
+            stage: "writing",
+            substep: step,
+            errorType: String(reflecting: type(of: error)),
+            errorDomain: nsError.domain,
+            errorCode: nsError.code,
+            errorDescription: "\(error)",
+            localizedDescription: error.localizedDescription,
+            modelRepoID: GemmaBundle.repoID,
+            modelDisplayName: GemmaBundle.displayName,
+            modelFolder: GemmaBundle.current.folderName,
+            downloadMarkerPresent: FileManager.default.fileExists(
+                atPath: directory.appendingPathComponent(".complete").path),
+            files: FailureDiagnostics.fileStates(
+                directory: directory,
+                expected: GemmaBundle.files.map { (name: $0.name, size: $0.size) }),
+            mlxError: mlxError?.trimmingCharacters(in: .whitespacesAndNewlines),
+            rawOutputFile: step == "parse" ? Self.rawOutputFileName : nil,
+            peakMemoryMB: peakMemoryMB,
+            availableMemoryMB: MemorySampler.megabytes(MemorySampler.availableBytes()),
+            deviceModel: DeviceInfo.modelIdentifier,
+            osVersion: DeviceInfo.osVersion,
+            appBuild: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?")
+        FailureDiagnostics.record(record, documentsDirectory: documentsDirectory)
+    }
+
+    /// Build 18: where an unparseable answer is preserved.
+    static let rawOutputFileName = "gemma-last-output.txt"
 
     // MARK: - Engine
 
@@ -295,7 +390,8 @@ final class GemmaSongwriter: @unchecked Sendable {
         documentsDirectory: URL,
         cancellation: CancellationFlag,
         stage: @escaping @Sendable (String) -> Void,
-        samplePeak: @escaping @Sendable () -> Void
+        samplePeak: @escaping @Sendable () -> Void,
+        substep: WritingSubstep
     ) async throws -> WrittenSong {
         stage("Writing song…")
         GemmaErrorRecorder.beginRun(documentsDirectory: documentsDirectory)
@@ -308,9 +404,11 @@ final class GemmaSongwriter: @unchecked Sendable {
                         prompt: prompt,
                         instructions: instructions,
                         temperature: temperature,
+                        documentsDirectory: documentsDirectory,
                         cancellation: cancellation,
                         errorBox: box,
-                        samplePeak: samplePeak)
+                        samplePeak: samplePeak,
+                        substep: substep)
                 }
             })
             ACEStepMemory.clearCache()
@@ -333,9 +431,11 @@ final class GemmaSongwriter: @unchecked Sendable {
         prompt: String,
         instructions: String,
         temperature: Float,
+        documentsDirectory: URL,
         cancellation: CancellationFlag,
         errorBox: ErrorBox,
-        samplePeak: @escaping @Sendable () -> Void
+        samplePeak: @escaping @Sendable () -> Void,
+        substep: WritingSubstep
     ) async throws -> WrittenSong {
         // The container lives only inside withLoadedModel's scope.
         // When it returns, the last strong reference is gone, the
@@ -343,11 +443,13 @@ final class GemmaSongwriter: @unchecked Sendable {
         // (through the ACEStepCore helper, the same call the
         // ACE-Step adapter uses) — Gemma is fully out of memory
         // before ACE-Step ever loads.
+        substep.set("load")
         return try await withLoadedModel { container in
             // Load boundary: an MLX error raised while loading
             // (weights / tokenizer) is already in the box — fail
             // here, before any prompt processing on failed state.
             try errorBox.check()
+            substep.set("generate")
             samplePeak()
             let parameters = GenerateParameters(
                 maxTokens: 900, temperature: temperature, topP: 0.95,
@@ -380,16 +482,28 @@ final class GemmaSongwriter: @unchecked Sendable {
 
             let first = try await attempt(prompt)
             samplePeak()
+            substep.set("parse")
             if let song = SongParser.parse(first) {
                 return song
             }
             // One repair retry with the format enforced, then
             // give up plainly — garbage never reaches ACE-Step.
+            substep.set("generate")
             let second = try await attempt(prompt + "\n\n" + GemmaPersona.repairPrompt)
             samplePeak()
+            substep.set("parse")
             if let song = SongParser.parse(second) {
                 return song
             }
+            // Build 18: preserve BOTH raw answers before
+            // throwing — an unparseable-output failure is only
+            // diagnosable from the text the model actually
+            // produced, and through Build 17 it was discarded.
+            let raw = "=== attempt 1 (\(first.count) chars) ===\n\(first)\n\n"
+                + "=== attempt 2 (\(second.count) chars) ===\n\(second)\n"
+            try? raw.write(
+                to: documentsDirectory.appendingPathComponent(Self.rawOutputFileName),
+                atomically: true, encoding: .utf8)
             throw GemmaWriterError.unparseableOutput
         }
     }
@@ -424,7 +538,8 @@ final class GemmaSongwriter: @unchecked Sendable {
         documentsDirectory: URL,
         cancellation: CancellationFlag,
         stage: @escaping @Sendable (String) -> Void,
-        samplePeak: @escaping @Sendable () -> Void
+        samplePeak: @escaping @Sendable () -> Void,
+        substep: WritingSubstep
     ) async throws -> WrittenSong {
         throw GemmaWriterError.writingFailed("the MLX LLM engine is not in this build")
     }

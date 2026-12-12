@@ -11,9 +11,10 @@ import UIKit
 ///   (`com.andrepato.songspike.gemma-downloads`), so transfers
 ///   continue while the app is backgrounded or terminated and are
 ///   re-adopted on the next launch;
-/// - progress + resume state persisted to disk
-///   (`Models/gemma-download-state.json`) as files land and as
-///   resume data is captured;
+/// - progress + resume state persisted to disk (per-spec state
+///   file — `Models/gemma-download-state.json` for the 1B,
+///   `Models/gemma-download-state-270m.json` for the 270M) as
+///   files land and as resume data is captured;
 /// - a storage pre-flight gate before the run starts (remaining
 ///   bytes vs the volume's available capacity, plus the same
 ///   512 MB safety margin as the bundle downloader);
@@ -39,23 +40,39 @@ import UIKit
 /// override), the snapshot shows winner + measured speed, and
 /// resume data is source-bound exactly as in `ModelDownloader`.
 /// The pinned hashes below are verified regardless of source.
-/// Build 10: the songwriting model is now the SMALLEST Gemma text
-/// model published as MLX 4-bit by mlx-community —
+/// Build 10: the songwriting model became the SMALLEST Gemma text
+/// model published as MLX 4-bit by mlx-community at the time —
 /// `gemma-3-1b-it-4bit` (~772 MB total vs the 4B's 2.6 GB; André's
-/// order: smaller download, less memory, doubly so on iPhone). It
-/// is the same `gemma3_text` architecture (Gemma3ForCausalLM) the
-/// pinned mlx-swift-lm stack already loads for the 4B text model,
-/// so the load path is unchanged — only the catalogue moved. The
-/// file list, sizes and SHA-256 below were verified live against
-/// the Hugging Face API on 2026-11-29 (repo revision
-/// 2d44e83dc9e80843d22fb941d3d699a0b1351aa6). A device that already
-/// downloaded the 4B keeps those files untouched and unused — the
-/// 1B lives in its own folder; nothing is deleted.
+/// order: smaller download, less memory, doubly so on iPhone).
+///
+/// Build 17 (André's order, 2026-12-12: "add the smallest Gemma
+/// model for writing on iPhone"): the catalogue is now PER-DEVICE.
+/// iPhones get `gemma-3-270m-it-4bit` (~190 MB total) — the
+/// smallest Gemma published as MLX 4-bit; iPads keep the 1B.
+/// Both are the same `gemma3_text` architecture
+/// (Gemma3ForCausalLM) the pinned mlx-swift-lm 3.32.3 factory
+/// loads (`"gemma3_text"` → Gemma3TextModel, verified in the
+/// pinned checkout's LLMModelFactory), and both were converted
+/// by mlx-lm with the same file layout. The 270M's config
+/// decodes against Gemma3TextConfiguration field by field
+/// (hidden 640 / 18 layers / pattern default 6 matches its
+/// layer_types; rope_scaling null → nil). Two 270M specifics
+/// were verified before wiring it in:
+///   - its chat template lives in a separate `chat_template.jinja`
+///     file (its tokenizer_config.json carries no inline one);
+///     the pinned swift-transformers 1.4.0 local-folder loader
+///     merges that file into the tokenizer config (Hub.swift),
+///     so the file is IN the download list below;
+///   - its tokenizer files are byte-identical to the 1B's
+///     (same SHA-256 for tokenizer.model / tokenizer.json —
+///     the Gemma 3 family shares the 262,144-token vocabulary).
+/// File lists, sizes and SHA-256 verified live against the
+/// Hugging Face API: 1B on 2026-11-29 (revision
+/// 2d44e83dc9e80843d22fb941d3d699a0b1351aa6), 270M on 2026-12-12
+/// (revision ff1143e3a10547c9f2129e94ca37059b096b23f4).
+/// Each spec lives in its own folder; a device only ever uses
+/// its own spec, and nothing from another spec is deleted.
 enum GemmaBundle {
-    static let repoID = "mlx-community/gemma-3-1b-it-4bit"
-    static let revision = "2d44e83dc9e80843d22fb941d3d699a0b1351aa6"
-    /// Human label used in the writing-run log.
-    static let displayName = "Gemma 3 1B IT (MLX 4-bit)"
 
     struct File: Sendable, Equatable {
         var name: String
@@ -73,28 +90,101 @@ enum GemmaBundle {
         }
     }
 
-    /// Download order: everything the MLX loader + tokenizer need.
-    /// (.gitattributes / README.md are not model files and are not
-    /// fetched.) The 733 MB weights file goes last so all small
-    /// files are settled before the long transfer.
-    static let files: [File] = [
-        File(name: "config.json", size: 1_098, sha256: nil),
-        File(name: "added_tokens.json", size: 35, sha256: nil),
-        File(name: "special_tokens_map.json", size: 662, sha256: nil),
-        File(name: "model.safetensors.index.json", size: 50_542, sha256: nil),
-        File(name: "tokenizer_config.json", size: 1_156_999, sha256: nil),
-        File(name: "tokenizer.model", size: 4_689_074,
-             sha256: "1299c11d7cf632ef3b4e11937501358ada021bbdf7c47638d13c0ee982f2e79c"),
-        File(name: "tokenizer.json", size: 33_384_568,
-             sha256: "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795"),
-        File(name: "model.safetensors", size: 732_577_304,
-             sha256: "229f1dfe07d60d4af01e7b2e356b3d33f00c2c1c1b02394d7b3a70e6700405de"),
-    ]
+    struct Spec: Sendable {
+        var repoID: String
+        var revision: String
+        /// Human label used in the writing-run log.
+        var displayName: String
+        /// The model's folder under Models/ — also the repo's
+        /// last path component for both specs.
+        var folderName: String
+        /// Plain-words size for setup / wait copy ("about 0.8 GB").
+        var sizeLabel: String
+        /// Short form for button/row labels ("≈ 0.8 GB").
+        var sizeShortLabel: String
+        /// Persisted download-state file name. Build 17: the
+        /// state is per-spec — the two catalogues share file
+        /// NAMES with different sizes/hashes, so one state file
+        /// cannot serve both. The 1B keeps the historical name
+        /// (existing devices' state is untouched); the 270M gets
+        /// its own.
+        var stateFileName: String
+        var files: [File]
+        var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
+    }
 
-    static var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
+    /// The 1B — iPads (and the pre-Build 17 default everywhere).
+    static let padSpec = Spec(
+        repoID: "mlx-community/gemma-3-1b-it-4bit",
+        revision: "2d44e83dc9e80843d22fb941d3d699a0b1351aa6",
+        displayName: "Gemma 3 1B IT (MLX 4-bit)",
+        folderName: "gemma-3-1b-it-4bit",
+        sizeLabel: "about 0.8 GB",
+        sizeShortLabel: "≈ 0.8 GB",
+        stateFileName: "gemma-download-state.json",
+        files: [
+            File(name: "config.json", size: 1_098, sha256: nil),
+            File(name: "added_tokens.json", size: 35, sha256: nil),
+            File(name: "special_tokens_map.json", size: 662, sha256: nil),
+            File(name: "model.safetensors.index.json", size: 50_542, sha256: nil),
+            File(name: "tokenizer_config.json", size: 1_156_999, sha256: nil),
+            File(name: "tokenizer.model", size: 4_689_074,
+                 sha256: "1299c11d7cf632ef3b4e11937501358ada021bbdf7c47638d13c0ee982f2e79c"),
+            File(name: "tokenizer.json", size: 33_384_568,
+                 sha256: "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795"),
+            File(name: "model.safetensors", size: 732_577_304,
+                 sha256: "229f1dfe07d60d4af01e7b2e356b3d33f00c2c1c1b02394d7b3a70e6700405de"),
+        ])
+
+    /// The 270M — iPhones (Build 17). Download order mirrors the
+    /// 1B's: everything the MLX loader + tokenizer need, weights
+    /// last. (.gitattributes / README.md / generation_config.json
+    /// are not fetched — the loader does not read them, exactly
+    /// as with the 1B.)
+    static let phoneSpec = Spec(
+        repoID: "mlx-community/gemma-3-270m-it-4bit",
+        revision: "ff1143e3a10547c9f2129e94ca37059b096b23f4",
+        displayName: "Gemma 3 270M IT (MLX 4-bit)",
+        folderName: "gemma-3-270m-it-4bit",
+        sizeLabel: "about 0.2 GB",
+        sizeShortLabel: "≈ 0.2 GB",
+        stateFileName: "gemma-download-state-270m.json",
+        files: [
+            File(name: "config.json", size: 1_653, sha256: nil),
+            File(name: "added_tokens.json", size: 35, sha256: nil),
+            File(name: "special_tokens_map.json", size: 662, sha256: nil),
+            File(name: "model.safetensors.index.json", size: 34_944, sha256: nil),
+            File(name: "tokenizer_config.json", size: 1_155_373, sha256: nil),
+            File(name: "chat_template.jinja", size: 1_532, sha256: nil),
+            File(name: "tokenizer.model", size: 4_689_074,
+                 sha256: "1299c11d7cf632ef3b4e11937501358ada021bbdf7c47638d13c0ee982f2e79c"),
+            File(name: "tokenizer.json", size: 33_384_568,
+                 sha256: "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795"),
+            File(name: "model.safetensors", size: 150_939_130,
+                 sha256: "bf8b442cff5dd7c9ac6b5695310d5b66a4d0a4c3780f5c774fb90cd0c352bd9d"),
+        ])
+
+    /// The spec THIS device uses: phones get the smallest Gemma,
+    /// everything else the 1B. Hardware-identifier based (the
+    /// same DeviceInfo the run log uses), so the choice is made
+    /// identically in Foundation-only code paths.
+    static var current: Spec {
+        DeviceInfo.modelIdentifier.hasPrefix("iPhone") ? phoneSpec : padSpec
+    }
+
+    // The active spec, forwarded — every existing call site
+    // (downloader, songwriter, view model, views) reads these.
+    static var repoID: String { current.repoID }
+    static var revision: String { current.revision }
+    static var displayName: String { current.displayName }
+    static var sizeLabel: String { current.sizeLabel }
+    static var sizeShortLabel: String { current.sizeShortLabel }
+    static var files: [File] { current.files }
+
+    static var totalBytes: Int64 { current.totalBytes }
 
     static var directory: URL {
-        ModelBundles.modelsDirectory.appendingPathComponent("gemma-3-1b-it-4bit", isDirectory: true)
+        ModelBundles.modelsDirectory.appendingPathComponent(current.folderName, isDirectory: true)
     }
 
     /// Build 10: the file's URL on the given download source (the
@@ -353,7 +443,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     // MARK: - Paths
 
     private static var stateFileURL: URL {
-        ModelBundles.modelsDirectory.appendingPathComponent("gemma-download-state.json")
+        ModelBundles.modelsDirectory.appendingPathComponent(GemmaBundle.current.stateFileName)
     }
 
     private static func loadState() -> GemmaStateFile? {
@@ -1033,7 +1123,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                     self.lock.unlock()
                 })
                 self.finishRun(success: false,
-                               message: "Download stalled — no progress for over a minute. Tap Create a song to resume.")
+                               message: "Download stalled — no progress for over a minute. Tap Resume in the Models tab to resume.")
             }
         }
         timer.resume()
@@ -1225,7 +1315,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             }
         } catch {
             finishRun(success: false,
-                      message: "The downloaded copy of \(fileName) could not be saved intact. Tap Create a song to resume.")
+                      message: "The downloaded copy of \(fileName) could not be saved intact. Tap Resume in the Models tab to resume.")
             return
         }
         lock.lock()
@@ -1307,7 +1397,7 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
         if shouldFailRun {
             finishRun(success: false,
-                      message: "Download stopped: \(nsError.localizedDescription) Tap Create a song to resume.")
+                      message: "Download stopped: \(nsError.localizedDescription) Tap Resume in the Models tab to resume.")
         }
     }
 

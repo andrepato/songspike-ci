@@ -151,12 +151,30 @@ enum ModelIntegrity {
         var hasher = SHA256Hasher()
         #endif
         while true {
-            let chunk: Data?
-            do {
-                chunk = try handle.read(upToCount: 4 * 1024 * 1024)
-            } catch {
-                return nil
+            // Build 17 (iPhone freeze review, Claude F3 —
+            // defensive): each 4 MB chunk bridges from an
+            // Objective-C NSData return; wrapping the iteration
+            // in an autoreleasepool guarantees the chunk's
+            // buffers are released per iteration even if the
+            // bridged return is autoreleased, so hashing a
+            // multi-GB file can never accumulate chunk buffers
+            // for the file's whole duration. (Swift ARC scopes
+            // the Data per iteration in the expected case; this
+            // removes the bridging uncertainty from the one
+            // loop both reviewers flagged.)
+            var readFailed = false
+            let chunk: Data? = autoreleasepool {
+                do {
+                    return try handle.read(upToCount: 4 * 1024 * 1024)
+                } catch {
+                    readFailed = true
+                    return nil
+                }
             }
+            // A read error is not EOF: the file's hash is
+            // unknowable, so the whole hash fails (the caller's
+            // mismatch path then treats the file as unverified).
+            if readFailed { return nil }
             // EOF is an empty Data on Darwin and nil in
             // swift-corelibs-foundation — both end the loop.
             guard let chunk, !chunk.isEmpty else { break }

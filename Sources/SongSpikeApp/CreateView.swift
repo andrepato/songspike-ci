@@ -92,7 +92,7 @@ struct CreateView: View {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let candidates: [(file: String, label: String, caption: String)] = [
             ("launch.json", "Share launch record",
-             "The launch record: this device's capability verdict, its per-app memory limit, and the footprint at launch."),
+             "The launch record: this device's per-app memory limit and the footprint at launch."),
             ("runs.csv", "Share run measurements",
              "One row per generation: stage reached, timings, memory against the limit, and the outcome — the evidence for a failed or killed run."),
             ("metrickit-diagnostics.jsonl", "Share MetricKit diagnostics",
@@ -137,8 +137,10 @@ struct CreateView: View {
                 Label("Create a song", systemImage: "wand.and.stars")
                     .frame(maxWidth: .infinity)
             }
-            .disabled(viewModel.isCreatingSong || viewModel.isGenerating
-                || !viewModel.capability.isSupported)
+            // Build 17: disabled only while a song is being made
+            // — the Build 11 capability condition is gone with
+            // the RAM gate; no device state disables this button.
+            .disabled(viewModel.isCreatingSong || viewModel.isGenerating)
             // Build 11 (P0.2): the background-generation contract,
             // stated at the point of creation — songs are made
             // with the app open; leaving stops the song (and the
@@ -147,15 +149,6 @@ struct CreateView: View {
                 + "Downloads, by contrast, continue in the background.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            if !viewModel.capability.isSupported {
-                Text(viewModel.capabilityMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            } else if viewModel.capability.preferredTier == .int4 {
-                Text("This device uses the smaller int4 planner — picked automatically for its memory size.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
             if let blockNote = createBlockNote {
                 Text(blockNote)
                     .font(.footnote)
@@ -300,11 +293,11 @@ struct CreateView: View {
 
     /// Build 11 (P0.1): the Create block reason, in plain language,
     /// rendered under the button. Nil when creation can start (or
-    /// when a more specific line — capability, feedback, pending —
-    /// already covers the state).
+    /// when a more specific line — feedback, pending — already
+    /// covers the state). Build 17: no device case exists.
     private var createBlockNote: String? {
         switch viewModel.createBlock {
-        case .none, .alreadyCreating, .deviceUnsupported:
+        case .none, .alreadyCreating:
             return nil
         case .musicModelsBusy:
             return viewModel.downloadSnapshot.isValidating && !viewModel.downloadSnapshot.isActive

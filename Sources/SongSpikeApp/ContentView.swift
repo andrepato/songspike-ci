@@ -42,6 +42,7 @@ struct ContentView: View {
 /// low storage) shown above the action areas — RenderSpike's
 /// WarningsBanner, with the same three PreflightWarnings checks.
 struct WarningsBanner: View {
+    @EnvironmentObject private var viewModel: GenerationViewModel
     @State private var warnings: [String] = []
 
     var body: some View {
@@ -58,7 +59,13 @@ struct WarningsBanner: View {
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             }
         }
-        .onAppear { warnings = PreflightWarnings.current() }
+        // Build 17 (freeze review A1): the free-space input is
+        // the view model's published cache — the banner no
+        // longer runs the slow capacity query itself, not even
+        // once per appear.
+        .onAppear {
+            warnings = PreflightWarnings.current(freeBytes: viewModel.freeSpaceBytes)
+        }
     }
 }
 
@@ -67,7 +74,11 @@ struct WarningsBanner: View {
 /// on-device work are named BEFORE the user starts, with what to
 /// change.
 enum PreflightWarnings {
-    static func current() -> [String] {
+    /// Build 17: the free-space figure is an INPUT (the view
+    /// model's off-main-refreshed cache), never queried here —
+    /// this function used to run the documented-slow
+    /// volume-capacity IPC itself, from view code.
+    static func current(freeBytes: Int64) -> [String] {
         var warnings: [String] = []
         let info = ProcessInfo.processInfo
         if info.isLowPowerModeEnabled {
@@ -81,9 +92,8 @@ enum PreflightWarnings {
         default:
             break
         }
-        let free = freeDiskBytes()
-        if free >= 0, free < 2 * 1024 * 1024 * 1024 {
-            warnings.append("Only \(ByteCountFormatter.string(fromByteCount: free, countStyle: .file)) of storage is free — model downloads need several GB each. Free up space before downloading.")
+        if freeBytes >= 0, freeBytes < 2 * 1024 * 1024 * 1024 {
+            warnings.append("Only \(ByteCountFormatter.string(fromByteCount: freeBytes, countStyle: .file)) of storage is free — model downloads need several GB each. Free up space before downloading.")
         }
         return warnings
     }

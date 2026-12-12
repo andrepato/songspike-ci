@@ -55,13 +55,29 @@ struct ModelsView: View {
                     // Build 15: the banner renders the shared
                     // presentation, actions included.
                     RunStatusBanner()
-                    if PreflightWarnings.freeDiskBytes() >= 0 {
+                    // Build 17 (freeze review A1): the value is
+                    // the view model's PUBLISHED cache, refreshed
+                    // off the main thread — Builds ≤ 16 called
+                    // freeDiskBytes() twice right here, in body,
+                    // on every render.
+                    if viewModel.freeSpaceBytes >= 0 {
                         HStack {
                             Label("Free storage", systemImage: "internaldrive")
                             Spacer()
-                            Text(Format.bytes(PreflightWarnings.freeDiskBytes()))
+                            Text(Format.bytes(viewModel.freeSpaceBytes))
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    // Build 17 (freeze review, Claude F5): a
+                    // refusal or failure from a Models action is
+                    // visible HERE, on the tab where the tap
+                    // happened — Builds ≤ 16 rendered errorMessage
+                    // only in Create, so a refused Models tap
+                    // looked like a dead button.
+                    if let error = viewModel.errorMessage {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
                     }
                 }
                 if viewModel.needsSetupIntro {
@@ -81,9 +97,9 @@ struct ModelsView: View {
     /// download, stating what the app needs — sizes, minutes per
     /// song, the app-open contract, the offline promise — with the
     /// download starting only from this section's explicit tap.
-    /// No surprise walls after commitment (review O7). On a
-    /// capability-unsupported device the refusal stands here
-    /// instead of a download offer (Build 11 gate, coordinated).
+    /// No surprise walls after commitment (review O7). (Build 17:
+    /// the Build 11 capability refusal that could stand here is
+    /// gone with the RAM gate — the offer stands on every device.)
     /// It sits above the entries because for a fresh install it
     /// IS the answer to this screen's question.
     private var setupIntroSection: some View {
@@ -91,29 +107,22 @@ struct ModelsView: View {
             Text("SongSpike writes and performs songs entirely on this device — "
                 + "nothing is uploaded, and after setup everything works offline.")
                 .font(.footnote)
-            Text("• Music models: a one-time download of about 9 GB"
-                + (viewModel.capability.preferredTier == .int4
-                    ? " (this device uses the smaller int4 planner, picked for its memory size)."
-                    : "."))
+            Text("• Music models: a one-time download of \(viewModel.musicSizeLabel).")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            Text("• Writing model (Gemma): a further download of about 0.8 GB, "
+            Text("• Writing model (Gemma): a further download of \(GemmaBundle.sizeLabel), "
                 + "also from this screen — it is part of setup too, and Create never starts it.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Text("• Each song then takes a few minutes to make, with the app open.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            if !viewModel.capability.isSupported {
-                Text(viewModel.capabilityMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            } else {
-                Button {
-                    viewModel.acknowledgeSetupAndDownload()
-                } label: {
-                    Label("Download the music models", systemImage: "arrow.down.circle")
-                }
+            // Build 17: no capability branch — the RAM gate is
+            // gone, so the download offer stands on every device.
+            Button {
+                viewModel.acknowledgeSetupAndDownload()
+            } label: {
+                Label("Download the music models", systemImage: "arrow.down.circle")
             }
         } header: {
             Text("Before the first song")
@@ -156,18 +165,13 @@ struct ModelsView: View {
                 }
             } else if viewModel.showDownloadProgress {
                 downloadProgress
-            } else if !viewModel.capability.isSupported {
-                // Build 11 (P0.4): on a device that cannot run
-                // generation there is no Download button to tap
-                // into a dead end — the refusal stands here.
-                Text(viewModel.capabilityMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             } else {
+                // Build 17: no capability branch — every device
+                // gets the Download button (the RAM gate is gone).
                 Button {
                     viewModel.downloadModels()
                 } label: {
-                    Label("Download (≈ 8 GB)", systemImage: "arrow.down.circle")
+                    Label("Download (\(viewModel.musicSizeShortLabel))", systemImage: "arrow.down.circle")
                 }
             }
         } header: {
@@ -265,29 +269,27 @@ struct ModelsView: View {
                 // entry offers no download — the intro above is
                 // where setup starts (its acknowledgement gates
                 // BOTH downloads now).
-                Text("Not downloaded yet (≈ 0.8 GB)")
+                Text("Not downloaded yet (\(GemmaBundle.sizeShortLabel))")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Text("Downloads start from \u{201C}Before the first song\u{201D} above — the writing model is part of setup.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if !viewModel.capability.isSupported {
-                Text(viewModel.capabilityMessage)
-                    .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
                 // Build 16: the writing model's own Download —
                 // the download lives HERE, in Models, as part of
                 // setup (André, 2026-12-09). Builds ≤ 15 had no
                 // button: the only start was a side effect of the
-                // first Create tap.
-                Text("Not downloaded yet (≈ 0.8 GB)")
+                // first Create tap. Build 17: no capability
+                // branch (gate gone); the size is the active
+                // spec's (270M on iPhone, 1B on iPad).
+                Text("Not downloaded yet (\(GemmaBundle.sizeShortLabel))")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Button {
                     viewModel.downloadGemma()
                 } label: {
-                    Label("Download (≈ 0.8 GB)", systemImage: "arrow.down.circle")
+                    Label("Download (\(GemmaBundle.sizeShortLabel))", systemImage: "arrow.down.circle")
                 }
                 if let presentation = viewModel.pendingPresentation,
                    viewModel.pendingWait?.blocker == .gemma,

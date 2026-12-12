@@ -1,9 +1,12 @@
 import Foundation
 
-// Build 11 host tests for the "Trust" logic: the device
-// capability gate (P0.4), the Create block derivation (P0.1), the
-// watchdog / hash-drain coordination (P0.3), the persisted create
-// intent (P0.6) and the reported-source honesty rule (P0.5).
+// Build 11 host tests for the "Trust" logic: the Create block
+// derivation (P0.1), the watchdog / hash-drain coordination
+// (P0.3), the persisted create intent (P0.6) and the reported-
+// source honesty rule (P0.5). Build 17 replaced the device
+// capability gate (P0.4) checks with the no-gate proofs below:
+// the gate is deleted, and these tests pin that no derivation
+// can block on device/RAM again.
 // Compiled on the host against the app sources (TrustLogic.swift,
 // MusicEngine.swift, DownloadSource.swift — pure Foundation).
 // Run: swiftc Sources/SongSpikeApp/TrustLogic.swift \
@@ -21,50 +24,62 @@ func check(_ condition: Bool, _ label: String) {
     }
 }
 
-// MARK: - Device capability gate (P0.4)
+// MARK: - Build 17: the RAM gate is gone (replaces P0.4)
 
-check(DeviceCapability.evaluate(perAppLimitMB: 12_400) == .capable(preferredTier: .int8),
-      "capability: 12.4 GB limit (iPad-class) → int8")
-check(DeviceCapability.evaluate(perAppLimitMB: 7_000) == .capable(preferredTier: .int8),
-      "capability: exactly the int8 floor → int8")
-check(DeviceCapability.evaluate(perAppLimitMB: 6_999) == .capable(preferredTier: .int4),
-      "capability: just under the int8 floor → int4")
-check(DeviceCapability.evaluate(perAppLimitMB: 5_800) == .capable(preferredTier: .int4),
-      "capability: exactly the int4 floor → int4")
-check(DeviceCapability.evaluate(perAppLimitMB: 5_799) == .unsupported,
-      "capability: just under the int4 floor → unsupported")
-check(DeviceCapability.evaluate(perAppLimitMB: 2_400) == .unsupported,
-      "capability: 2.4 GB limit (old/small device) → unsupported")
-check(DeviceCapability.unsupported.isSupported == false
-      && DeviceCapability.capable(preferredTier: .int4).isSupported,
-      "capability: isSupported reflects the verdict")
-check(DeviceCapability.capable(preferredTier: .int4).preferredTier == .int4
-      && DeviceCapability.unsupported.preferredTier == nil,
-      "capability: preferredTier exposed only when capable")
+check(MusicTierChoice.tier(isPhone: true) == .int4,
+      "tierChoice: phone → int4 (silent, automatic)")
+check(MusicTierChoice.tier(isPhone: false) == .int8,
+      "tierChoice: non-phone → int8 (silent, automatic)")
+
+// No code path blocks on capability: CreateBlock has no device
+// case at all (a compile-time fact — this suite would not build
+// against a derivation that could produce one), and the FULL
+// input matrix below derives only activity blocks. Together
+// with the deleted DeviceCapability type, this is the host-side
+// proof that nothing in the pure logic can refuse on RAM.
+var matrixOK = true
+for creating in [false, true] {
+    for aceActive in [false, true] {
+        for aceValidating in [false, true] {
+            for gemmaActive in [false, true] {
+                let block = CreateBlock.derive(
+                    isCreating: creating, aceActive: aceActive,
+                    aceValidating: aceValidating, gemmaActive: gemmaActive)
+                switch (creating, aceActive || aceValidating, gemmaActive) {
+                case (true, _, _):
+                    matrixOK = matrixOK && block == .alreadyCreating
+                case (false, true, _):
+                    matrixOK = matrixOK && block == .musicModelsBusy
+                case (false, false, true):
+                    matrixOK = matrixOK && block == .writingModelBusy
+                case (false, false, false):
+                    matrixOK = matrixOK && block == .none
+                }
+            }
+        }
+    }
+}
+check(matrixOK, "createBlock: full 16-input matrix — activity blocks only, never a device block")
 
 // MARK: - Create block derivation (P0.1)
 
-check(CreateBlock.derive(isCreating: false, deviceSupported: true,
+check(CreateBlock.derive(isCreating: false,
                          aceActive: false, aceValidating: false,
                          gemmaActive: false) == .none,
-      "createBlock: idle + supported → none")
-check(CreateBlock.derive(isCreating: true, deviceSupported: true,
+      "createBlock: idle → none")
+check(CreateBlock.derive(isCreating: true,
                          aceActive: false, aceValidating: false,
                          gemmaActive: false) == .alreadyCreating,
       "createBlock: creating wins over everything")
-check(CreateBlock.derive(isCreating: false, deviceSupported: false,
-                         aceActive: true, aceValidating: false,
-                         gemmaActive: false) == .deviceUnsupported,
-      "createBlock: unsupported beats download states")
-check(CreateBlock.derive(isCreating: false, deviceSupported: true,
+check(CreateBlock.derive(isCreating: false,
                          aceActive: true, aceValidating: false,
                          gemmaActive: true) == .musicModelsBusy,
       "createBlock: ACE busy beats Gemma busy")
-check(CreateBlock.derive(isCreating: false, deviceSupported: true,
+check(CreateBlock.derive(isCreating: false,
                          aceActive: false, aceValidating: true,
                          gemmaActive: false) == .musicModelsBusy,
       "createBlock: ACE verification alone blocks as musicModelsBusy")
-check(CreateBlock.derive(isCreating: false, deviceSupported: true,
+check(CreateBlock.derive(isCreating: false,
                          aceActive: false, aceValidating: false,
                          gemmaActive: true) == .writingModelBusy,
       "createBlock: Gemma busy alone → writingModelBusy")
@@ -538,6 +553,18 @@ check(presentation(wait(gemmaBegun: false))?.actions == [.downloadInModels, .can
       && presentation(wait(gemmaBegun: false))?.headline
         == "Next: a Rock song — the writing model isn't downloaded yet.",
       "presentation/never-begun (armed): identical value — a Create tap cannot improve on Models")
+
+// 4. Build 17: the size in the detail is the ACTIVE writing
+//    model's — an iPhone (270M) reads "about 0.2 GB", never the
+//    1B's "about 0.8 GB"; the default stays the 1B's label.
+let phonePresentation = PendingWaitPresentation.make(
+    styleName: "Rock", wait: wait(gemmaBegun: false, chainArmed: false),
+    createReady: false, writingModelSizeLabel: "about 0.2 GB")
+check(phonePresentation?.detail?.contains("about 0.2 GB") == true
+      && phonePresentation?.detail?.contains("0.8 GB") == false,
+      "presentation/never-begun (iPhone): detail carries the 270M size label, not the 1B's")
+check(neverBegun?.detail?.contains("about 0.8 GB") == true,
+      "presentation/never-begun (default): detail carries the 1B size label")
 
 // MARK: - Build 16: download summary derivation
 //

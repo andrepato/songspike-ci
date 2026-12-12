@@ -12,54 +12,22 @@ import Foundation
 /// Each decision below exists so the UI can say, in advance and in
 /// plain language, what is true.
 
-// MARK: - Device capability gate (P0.4 / review A6)
+// MARK: - Music tier choice (Build 17 — replaces the P0.4 gate)
 
-/// Can this device actually RUN song generation — answered from
-/// the measured per-app memory limit BEFORE any model download
-/// starts. Build 10 had no ACE-Step gate at all: the tier was
-/// hard-fixed at int8, so a 4–6 GB phone could download ~9.4 GB of
-/// models and only learn at the first jetsam that it could never
-/// run them (review A6). The gate now picks the tier the device
-/// can hold, or refuses openly.
-///
-/// The thresholds are engineering estimates from the staged
-/// engine's measured shape (Build 5 review: all-resident peak
-/// ~16 GB; staged load/release peak estimated ~6–8 GB at int8 —
-/// the int4 planner trims roughly a gigabyte of that). They are
-/// labelled estimates, not device measurements; launch.json
-/// records the evaluated limit + verdict on every device so the
-/// first real runs can correct them with evidence.
-enum DeviceCapability: Equatable, Sendable {
-    /// Generation can run; the planner tier this device should
-    /// use (chosen automatically — there is no tier picker).
-    case capable(preferredTier: PlannerTier)
-    /// Generation cannot run on this device. Downloads are
-    /// refused up front rather than into a dead end.
-    case unsupported
-
-    /// Per-app limit (MB) the int8 tier needs, estimated.
-    static let int8MinimumLimitMB: Double = 7_000
-    /// Per-app limit (MB) the int4 tier needs, estimated.
-    static let int4MinimumLimitMB: Double = 5_800
-
-    static func evaluate(perAppLimitMB: Double) -> DeviceCapability {
-        if perAppLimitMB >= int8MinimumLimitMB {
-            return .capable(preferredTier: .int8)
-        }
-        if perAppLimitMB >= int4MinimumLimitMB {
-            return .capable(preferredTier: .int4)
-        }
-        return .unsupported
-    }
-
-    var isSupported: Bool {
-        if case .capable = self { return true }
-        return false
-    }
-
-    var preferredTier: PlannerTier? {
-        if case .capable(let tier) = self { return tier }
-        return nil
+/// Build 17 (André's order, 2026-12-12): the Build 11 device
+/// capability gate is REMOVED — its blocking behaviour and every
+/// user-facing RAM message with it. André wants to try the app
+/// on his iPhone; nothing in the app may refuse to download or
+/// run because of RAM. What remains is a silent, practical tier
+/// choice: phones use the smaller int4 music tier, everything
+/// else uses int8. No threshold, no verdict, no refusal — the
+/// choice is never presented to the user as a judgement about
+/// their device. (The measured per-app limit is still recorded
+/// in launch.json as Diagnostics DATA, which is instrumentation,
+/// not a message or a limit.)
+enum MusicTierChoice {
+    static func tier(isPhone: Bool) -> PlannerTier {
+        isPhone ? .int4 : .int8
     }
 }
 
@@ -74,22 +42,22 @@ enum CreateBlock: Equatable, Sendable {
     case none
     /// A song is already being written / performed.
     case alreadyCreating
-    /// This device cannot run generation at all (capability gate).
-    case deviceUnsupported
     /// The music models are downloading or being verified.
     case musicModelsBusy
     /// The writing model is downloading or being verified.
     case writingModelBusy
 
+    /// Build 17: there is deliberately NO device/RAM case —
+    /// the capability gate is gone (André's order), so no
+    /// combination of inputs can derive a device block. The
+    /// host tests pin the full input matrix to prove it.
     static func derive(
         isCreating: Bool,
-        deviceSupported: Bool,
         aceActive: Bool,
         aceValidating: Bool,
         gemmaActive: Bool
     ) -> CreateBlock {
         if isCreating { return .alreadyCreating }
-        if !deviceSupported { return .deviceUnsupported }
         if aceActive || aceValidating { return .musicModelsBusy }
         if gemmaActive { return .writingModelBusy }
         return .none
@@ -492,7 +460,8 @@ struct PendingWaitPresentation: Equatable, Sendable {
     static func make(
         styleName: String,
         wait: PendingWait?,
-        createReady: Bool
+        createReady: Bool,
+        writingModelSizeLabel: String = "about 0.8 GB"
     ) -> PendingWaitPresentation? {
         guard let wait else {
             return PendingWaitPresentation(
@@ -557,7 +526,11 @@ struct PendingWaitPresentation: Equatable, Sendable {
             // there — and promise nothing automatic: the song
             // waits, saved, until the model is ready and the
             // user says "Make it now".
-            detail = "The writing model (about 0.8 GB) is part of setup — "
+            // Build 17: the size is the ACTIVE writing model's
+            // (iPhone's 270M is about 0.2 GB; the 1B is about
+            // 0.8 GB) — passed in by the view model, which owns
+            // the device-dependent catalogue.
+            detail = "The writing model (\(writingModelSizeLabel)) is part of setup — "
                 + "it downloads from the Models tab, and Create never starts it. "
                 + "Your \(styleName) song stays saved here until it's ready."
             actions = [.downloadInModels, .cancel]

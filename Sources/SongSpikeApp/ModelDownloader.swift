@@ -575,20 +575,30 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private(set) var previousInterruptionNote: String?
 
     private func capturePreviousDownloadDeath() {
+        // Build 17: the launch repair scan also arms the flag +
+        // breadcrumb (stage "launch-scan-verifying"), so a death
+        // is evidenced in two shapes — mid-download (incomplete
+        // files remain) and mid-scan (files all complete, but a
+        // bundles breadcrumb was left behind). Either shape with
+        // the flag still set means the previous process vanished.
+        let crumb = DownloadBreadcrumb.read()
+        let tierState = persisted.activeTier.flatMap { persisted.tiers[$0] }
+        let hasIncomplete = tierState?.repos.contains(where: {
+            $0.files.contains { !$0.completed }
+        }) ?? false
         guard UserDefaults.standard.bool(forKey: Self.runActiveDefaultsKey),
-              let activeRaw = persisted.activeTier,
-              let tierState = persisted.tiers[activeRaw],
-              tierState.repos.contains(where: {
-                  $0.files.contains { !$0.completed }
-              })
+              hasIncomplete || crumb?.downloader == "bundles"
         else { return }
-        let done = tierState.repos.reduce(0) {
+        let done = tierState?.repos.reduce(0) {
             $0 + $1.files.filter { $0.completed }.count
-        }
-        let total = tierState.repos.reduce(0) { $0 + $1.files.count }
-        var note = "The app closed or was killed during the last bundle "
-            + "download (\(done) of \(total) files complete). It resumed "
-            + "from the saved state — no files were lost."
+        } ?? 0
+        let total = tierState?.repos.reduce(0) { $0 + $1.files.count } ?? 0
+        var note = hasIncomplete
+            ? "The app closed or was killed during the last bundle "
+                + "download (\(done) of \(total) files complete). It resumed "
+                + "from the saved state — no files were lost."
+            : "The app closed or was killed during the launch file check. "
+                + "The check runs again at the next launch — no files were lost."
         // Build 10 (synthesis fix 11): the breadcrumb names where
         // it died — stage, file, memory and thermal state — the
         // detail that separates a hash-phase jetsam from a
@@ -949,11 +959,41 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             let appState = await UIApplication.shared.applicationState
             if appState == .background { return }
             #endif
-            // Build 7 (review fix 6): validating from the very start
-            // of the scan, including the network buildPlan window.
-            self.setValidating(true)
-            try? await self.buildPlan(tier: tier, source: SourceRacer.activeSource())
+            // Build 17 (iPhone freeze review, synthesis #1/#4/#5):
+            // the launch scan is now LOCAL-ONLY and EVIDENCED.
+            // - No network plan fetch: Builds ≤ 16 fetched all
+            //   four repos' plans from HF at every launch before
+            //   validating; the plan refresh belongs to actual
+            //   download runs (refreshPlanAndValidate keeps it).
+            //   The persisted plan already carries the expected
+            //   sizes/hashes the scan checks against.
+            // - No setValidating(true) up front: the flag is
+            //   raised by validateCompletedFiles when the hash
+            //   job actually RUNS — Builds ≤ 16 raised it before
+            //   queueing, and the HashScheduler gate could then
+            //   hold "Verifying files…" up for a whole transfer
+            //   with no hash running.
+            // - The scan arms the download-death evidence (run-
+            //   active flag + breadcrumb, stage
+            //   "launch-scan-verifying") for its duration:
+            //   Builds ≤ 16 ran it with running == false, so a
+            //   jetsam/watchdog death mid-scan left no trace —
+            //   the scan window was invisible to the app's own
+            //   diagnostics (Claude F4).
+            Self.setRunActiveFlag(true)
+            DownloadBreadcrumb.write(
+                downloader: "bundles", stage: "launch-scan-verifying",
+                fileName: nil, bytes: 0)
             let invalidated = await self.validateCompletedFilesOnHashQueue(tier: tier)
+            // Disarm — unless a real run took over meanwhile
+            // (its own evidence lifecycle owns the flag/crumb
+            // now), or the crumb is the Gemma downloader's.
+            if !self.isRunActive() {
+                Self.setRunActiveFlag(false)
+                if DownloadBreadcrumb.read()?.downloader == "bundles" {
+                    DownloadBreadcrumb.clear()
+                }
+            }
             guard !invalidated.isEmpty else {
                 self.emitSnapshot()
                 return
@@ -2726,12 +2766,23 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private func updateCachedCapacity() {
         lock.lock()
         let stale = Date().timeIntervalSince(lastCapacityCheckAt) > 5
+        if stale { lastCapacityCheckAt = Date() }
         lock.unlock()
-        guard stale, let capacity = Self.availableCapacity() else { return }
-        lock.lock()
-        cachedAvailableCapacity = capacity
-        lastCapacityCheckAt = Date()
-        lock.unlock()
+        guard stale else { return }
+        // Build 17 (iPhone freeze review, Claude F1): the
+        // capacity query is a documented-slow CacheDelete IPC —
+        // it must never run on the emit path's CALLER thread
+        // (emitSnapshot is called from the main thread at handler
+        // attach / start / restore). Refresh it on a utility
+        // queue and store under the lock; the snapshot's figure
+        // is a cache by design, so a beat of staleness is fine.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let capacity = Self.availableCapacity() else { return }
+            guard let self else { return }
+            self.lock.lock()
+            self.cachedAvailableCapacity = capacity
+            self.lock.unlock()
+        }
     }
 
     /// Call with lock held.

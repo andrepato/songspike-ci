@@ -125,12 +125,18 @@ final class GenerationViewModel: ObservableObject {
     /// this (never a silent return, never only an error at the
     /// bottom of the Form). Cleared when a chain starts.
     @Published private(set) var createFeedback: String?
-    /// Build 11 (P0.4 / review A6): the device capability verdict,
-    /// evaluated once at launch from the measured per-app memory
-    /// limit — BEFORE any download. An unsupported device is told
-    /// so up front; a smaller device gets the int4 tier picked
-    /// automatically.
-    @Published private(set) var capability: DeviceCapability = .capable(preferredTier: .int8)
+    /// Build 17 (iPhone freeze review, Claude F1 / Codex #5):
+    /// the device's free storage, published — refreshed OFF the
+    /// main thread, at most every 10 s (see refreshFreeSpace).
+    /// Builds ≤ 16 queried `volumeAvailableCapacityForImportant
+    /// UsageKey` synchronously inside ModelsView's body — twice
+    /// per render, and renders republish up to ~4×/s during
+    /// downloads — putting repeated blocking CacheDelete IPCs on
+    /// the main thread of the launch tab. Views now read this
+    /// stored value only; -1 means "not measured yet / could not
+    /// be measured".
+    @Published private(set) var freeSpaceBytes: Int64 = -1
+    private var lastFreeSpaceRefresh = Date.distantPast
     /// Build 14 (crash review #1): the launch gate — the
     /// structural replacement for Build 11's `launchRestoreDone`
     /// boolean, which the review proved could never block the
@@ -218,28 +224,40 @@ final class GenerationViewModel: ObservableObject {
     /// the tier picker is disabled in this state too (fix 8).
     var isVerifying: Bool { downloadSnapshot.isValidating }
 
-    // MARK: - Build 11: capability + create intent
+    // MARK: - Build 11: create intent (Build 17: capability gate removed)
 
-    /// The capability refusal, in plain language — shown in the
-    /// Create section and the models section on a device that
-    /// cannot run generation, before a single byte downloads.
-    var capabilityMessage: String {
-        "This device doesn't have enough memory to make songs — "
-            + "SongSpike needs a device with more RAM (like the iPad Pro). "
-            + "Downloading the models (about 9 GB) wouldn't change that, "
-            + "so no download has been started."
-    }
+    /// Build 17: the music download's plain-words size for THIS
+    /// device's tier (the catalogue's approximate totals: int8
+    /// ≈ 8.6 GB, int4 ≈ 7.9 GB) — one label, used by every
+    /// surface that names the size, so the words never disagree.
+    var musicSizeLabel: String { tier == .int8 ? "about 9 GB" : "about 8 GB" }
+    var musicSizeShortLabel: String { tier == .int8 ? "≈ 9 GB" : "≈ 8 GB" }
 
     /// Why Create cannot start right now (P0.1) — the Create
     /// section renders this next to the button; the button itself
-    /// is never replaced or silently greyed.
+    /// is never replaced or silently greyed. Build 17: no device
+    /// case exists (the RAM gate is gone, André's order).
     var createBlock: CreateBlock {
         CreateBlock.derive(
             isCreating: isCreatingSong || isGenerating,
-            deviceSupported: capability.isSupported,
             aceActive: downloadSnapshot.isActive,
             aceValidating: downloadSnapshot.isValidating,
             gemmaActive: gemmaSnapshot.isActive)
+    }
+
+    /// Build 17 (freeze review A1): refresh the published
+    /// free-space value OFF the main thread, throttled to one
+    /// query per 10 s no matter how often callers ask. The query
+    /// itself (PreflightWarnings.freeDiskBytes) is a documented-
+    /// slow CacheDelete IPC; it must never run inside a view
+    /// body or on the snapshot path's caller thread again.
+    func refreshFreeSpace() {
+        guard Date().timeIntervalSince(lastFreeSpaceRefresh) > 10 else { return }
+        lastFreeSpaceRefresh = Date()
+        Task.detached(priority: .utility) { [weak self] in
+            let value = PreflightWarnings.freeDiskBytes()
+            await MainActor.run { self?.freeSpaceBytes = value }
+        }
     }
 
     /// Build 15: the pending intent's ONE presentation —
@@ -259,7 +277,8 @@ final class GenerationViewModel: ObservableObject {
         return PendingWaitPresentation.make(
             styleName: style.name,
             wait: pendingWait,
-            createReady: pendingCreateReady)
+            createReady: pendingCreateReady,
+            writingModelSizeLabel: GemmaBundle.sizeLabel)
     }
 
     /// A restored/pending intent whose downloads are all ready:
@@ -445,21 +464,21 @@ final class GenerationViewModel: ObservableObject {
         // Build 5 (fix 1): log the per-app memory limit at launch —
         // footprint + available IS the jetsam limit iOS enforces.
         let limitMB = liveMemoryMB + availableMemoryMB
-        // Build 11 (P0.4 / review A6): the capability gate runs
-        // HERE, from that measured limit, before anything can
-        // download. A device that can only hold the smaller
-        // planner gets int4 picked automatically (the tier's
-        // didSet does not fire during init, so the repair scan
-        // below already uses the picked tier); a device that
-        // cannot run generation at all is refused openly in the
-        // UI instead of after a ~9.4 GB download.
-        let evaluated = DeviceCapability.evaluate(perAppLimitMB: limitMB)
-        capability = evaluated
-        if let preferred = evaluated.preferredTier, preferred != tier {
-            tier = preferred
-        }
+        // Build 17 (André's order, 2026-12-12): the Build 11
+        // capability gate is GONE — no RAM verdict is computed,
+        // nothing is refused, and no RAM message exists anywhere
+        // in the app. The music tier is chosen silently by
+        // device kind (MusicTierChoice): phones use int4, iPads
+        // int8. (The assignment is inside init, so the tier's
+        // didSet does not fire; the repair scan below already
+        // uses the chosen tier.) The measured limit still goes
+        // to launch.json below — Diagnostics data, not a gate.
+        let chosenTier = MusicTierChoice.tier(
+            isPhone: DeviceInfo.modelIdentifier.hasPrefix("iPhone"))
+        if chosenTier != tier { tier = chosenTier }
         refreshModelsReady()
         refreshCreatedSongs()
+        refreshFreeSpace()
         print(String(format: "SongSpike launch: footprint %.0f MB, available %.0f MB, per-app limit ≈ %.0f MB",
                      liveMemoryMB, availableMemoryMB, limitMB))
         // Build 7: the same line persisted to Documents/launch.json —
@@ -468,8 +487,7 @@ final class GenerationViewModel: ObservableObject {
         // the central UNVERIFIED number of the Build 6 crash review.
         Self.writeLaunchBreadcrumb(
             documentsDirectory: documentsDirectory,
-            footprintMB: liveMemoryMB, availableMB: availableMemoryMB, limitMB: limitMB,
-            capability: "\(evaluated)")
+            footprintMB: liveMemoryMB, availableMB: availableMemoryMB, limitMB: limitMB)
         // Build 5 (fix 1): a leftover run-inprogress.json means the
         // previous process died mid-run (jetsam or trap — it never got
         // to delete the file). Convert it into a "killed" run row so
@@ -560,6 +578,7 @@ final class GenerationViewModel: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.refreshFreeSpace()
                 self.recomputePendingWait()
                 self.advancePendingIntentIfPermitted()
             }
@@ -657,6 +676,10 @@ final class GenerationViewModel: ObservableObject {
                 // reconciliation) in step with this downloader.
                 self.refreshSetupIntro()
                 self.recomputePendingWait()
+                // Build 17: free space moves while downloads
+                // land — keep the published value fresh (the
+                // refresh itself is throttled + off-main).
+                self.refreshFreeSpace()
             }
         }
         downloader.onFinished = { [weak self] result in
@@ -694,6 +717,7 @@ final class GenerationViewModel: ObservableObject {
                 // so that .idle stranded the intent forever).
                 self.refreshSetupIntro()
                 self.recomputePendingWait()
+                self.refreshFreeSpace()
                 // Build 14 (crash review #1): the terminal cases
                 // split by what they DO. A completion may advance
                 // the chain — through the launch gate only, so a
@@ -752,12 +776,8 @@ final class GenerationViewModel: ObservableObject {
     }
 
     func downloadModels() {
-        // Build 11 (P0.4): the capability gate guards the manual
-        // Download tap too — no ~9 GB download into a dead end.
-        guard capability.isSupported else {
-            errorMessage = capabilityMessage
-            return
-        }
+        // Build 17: no capability guard — the RAM gate is gone
+        // (André's order); any device may download and try.
         // Build 12 (P1 honesty): the bundle download starts only
         // from the setup statement's own button until that has
         // been acknowledged — no path around it.
@@ -790,7 +810,17 @@ final class GenerationViewModel: ObservableObject {
     /// Build 12: the models section's resume for a stopped
     /// writing-model download (the Gemma state now has its own
     /// visible line there — see ContentView).
+    /// Build 17 (freeze review, Claude F6): the resume now goes
+    /// through the SAME setup-acknowledgement guard as
+    /// downloadGemma() — Builds ≤ 16 let this sibling path start
+    /// the download with no guard at all.
     func resumeGemmaDownload() {
+        guard !needsSetupIntro else {
+            errorMessage = "See \u{201C}Before the first song\u{201D} at the top — "
+                + "the downloads start from there, once you've seen what setup involves."
+            return
+        }
+        errorMessage = nil
         gemmaDownloader.start()
     }
 
@@ -799,15 +829,12 @@ final class GenerationViewModel: ObservableObject {
     /// order (2026-12-09): the writing model is a setup download
     /// that lives in Models; Builds ≤ 15 started it as a side
     /// effect of the first Create tap, which "doesn't make
-    /// sense". The gates match the music models': the capability
-    /// verdict and the setup acknowledgement both precede it —
-    /// the honesty section now describes BOTH downloads as
-    /// setup, and its acknowledgement unlocks both.
+    /// sense". The setup acknowledgement precedes it — the
+    /// honesty section describes BOTH downloads as setup, and
+    /// its acknowledgement unlocks both. (Build 17: the
+    /// capability verdict that also preceded it is gone with
+    /// the RAM gate.)
     func downloadGemma() {
-        guard capability.isSupported else {
-            errorMessage = capabilityMessage
-            return
-        }
         guard !needsSetupIntro else {
             errorMessage = "See \u{201C}Before the first song\u{201D} at the top — "
                 + "the downloads start from there, once you've seen what setup involves."
@@ -1147,19 +1174,14 @@ final class GenerationViewModel: ObservableObject {
             createFeedback = "A song is already being made — it finishes here first."
             return
         }
-        // Build 11 (P0.4): the capability gate comes before any
-        // download is started or awaited.
-        guard capability.isSupported else {
-            createFeedback = capabilityMessage
-            return
-        }
+        // Build 17: no capability check — the RAM gate is gone.
         // Build 12 (P1 honesty): until the setup statement has
         // been acknowledged, a Create tap points at it instead of
         // starting — or queueing an intent behind — a multi-GB
         // download the user hasn't seen the size of.
         if needsSetupIntro {
             createFeedback = "First, \u{201C}Before the first song\u{201D} at the top: "
-                + "SongSpike downloads its music models (about 9 GB) before the first song. "
+                + "SongSpike downloads its music models (\(musicSizeLabel)) before the first song. "
                 + "Nothing downloads until you tap the button there."
             return
         }
@@ -1219,7 +1241,7 @@ final class GenerationViewModel: ObservableObject {
             // removed.
             setPendingCreate(style: style)
             createFeedback = "The writing model isn't downloaded yet — "
-                + "it downloads from the Models tab (about 0.8 GB), as part of setup. "
+                + "it downloads from the Models tab (\(GemmaBundle.sizeLabel)), as part of setup. "
                 + "Your \(style.name) song is saved and waits until it's ready."
             return
         }
@@ -1476,8 +1498,7 @@ final class GenerationViewModel: ObservableObject {
     /// per-app limit, device, OS, build, pinned mlx-swift version).
     /// Overwritten at every launch; readable in the Files app.
     private static func writeLaunchBreadcrumb(
-        documentsDirectory: URL, footprintMB: Double, availableMB: Double, limitMB: Double,
-        capability: String
+        documentsDirectory: URL, footprintMB: Double, availableMB: Double, limitMB: Double
     ) {
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let fields: [String: Any] = [
@@ -1487,12 +1508,11 @@ final class GenerationViewModel: ObservableObject {
             "build": build,
             "footprintMB": footprintMB,
             "availableMB": availableMB,
+            // Build 17: still recorded as DATA (Diagnostics) —
+            // the Build 11 "capability" verdict field is gone
+            // with the gate; nothing reads this number to
+            // refuse anything.
             "perAppLimitMB": limitMB,
-            // Build 11: the capability gate's verdict for this
-            // device, so a wrong threshold is correctable from
-            // device evidence (the limit it was derived from is
-            // right above it).
-            "capability": capability,
             "mlxSwiftVersion": EngineVersions.mlxSwift,
         ]
         guard let data = try? JSONSerialization.data(

@@ -79,11 +79,17 @@ struct MLXACEStepEngine: MusicEngine {
         // used entirely inside that task, so no engine type crosses an
         // isolation boundary.
         return try await Task.detached(priority: .userInitiated) {
-            // Build 5 (review fix 3): cap the MLX cache at 1 GiB — the
-            // value every engine measurement was taken with. Build 4
-            // set no limit, so freed weight buffers stayed resident in
+            // Build 5 (review fix 3): cap the MLX cache — Build 4 set
+            // no limit, so freed weight buffers stayed resident in
             // the cache and the real peak ran above the measured one.
-            ACEStepMemory.setCacheLimit(bytes: 1 << 30)
+            // Build 22: the cap is per-tier (PlannerTier
+            // .mlxCacheLimitBytes) — 1 GiB stays for the int8/iPad
+            // tier every measurement was taken with; the int4 phone
+            // tier drops to 128 MiB after a Build 20 run was
+            // jetsam-killed at the plan stage at 2,384 MB of a
+            // ≈2,462 MB limit with a 1 GiB dead-buffer allowance
+            // inside that footprint.
+            ACEStepMemory.setCacheLimit(bytes: tier.mlxCacheLimitBytes)
 
             // Explicit bundle URLs into the downloader's folders
             // (folder names = HF repo last components; see

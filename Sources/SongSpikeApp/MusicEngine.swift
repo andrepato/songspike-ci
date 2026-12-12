@@ -25,6 +25,33 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
         }
     }
 
+    /// Build 22: the MLX buffer-cache ceiling for this tier, set by
+    /// the engine adapter at the start of every run.
+    ///
+    /// Through Build 21 the adapter set 1 GiB for EVERY tier — the
+    /// value the iPad measurements were taken with. The cache holds
+    /// FREED buffers (they still count in phys_footprint until MLX
+    /// returns them), so on the phone tier the allowance alone was
+    /// ~40% of the whole per-app budget: André's second Build 20 run
+    /// on the iPhone 13 was jetsam-killed DURING THE PLAN STAGE at
+    /// 2,384 MB against a ≈2,462 MB limit — ~78 MB of headroom —
+    /// with the 1.7 GB int4 planner as the only model loaded. The
+    /// pipeline already clears the cache at every stage release, so
+    /// what the ceiling bounds is within-stage accumulation (the
+    /// planner's prefill debris is the plan-stage case). The phone
+    /// tier caps it at 128 MiB: dead buffers go back to the OS
+    /// promptly and the cache component of the footprint can never
+    /// exceed 128 MB. The cost is more reallocation (speed, not
+    /// correctness — MLX reallocates on demand); on a tier that is
+    /// dying at 97% of its limit, survival outranks speed. The int8
+    /// (iPad) tier keeps the measured 1 GiB.
+    var mlxCacheLimitBytes: Int {
+        switch self {
+        case .int8: return 1 << 30
+        case .int4: return 128 << 20
+        }
+    }
+
     /// Pre-quantised planner bundle for this tier on Hugging Face.
     var plannerRepoID: String {
         switch self {

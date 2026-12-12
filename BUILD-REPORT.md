@@ -2855,3 +2855,105 @@ pick a style: the 270M now writes against the simple contract
 behind the salvage parser, and whatever it writes — song or
 failure — its raw words are in Diagnostics under "What the
 model wrote".
+
+## Build 20 — iPhone writing REVERTS to Gemma 3 1B: the 270M experiment is over (2026-12-12), SHIPPED VALID
+
+WHY. André approved the recommended route ("Go") after seeing
+the 270M's raw output in full (Build 19's "What the model wrote"
+view): it mostly echoed the prompt's placeholders ("(four short
+lines)", "Four short lines") instead of writing lyrics, repeated
+one refrain line, and looped the same block until cut off.
+Build 18's failure record had already pinned its failure to
+stage writing / sub-step parse / code 3 with the download 9/9
+verified and memory fine (peak 334 MB). Verdict: the 270M is
+below the floor for songwriting; the parser was never the real
+problem.
+
+CATALOGUE. GemmaBundle's per-device split (Build 17) is deleted:
+`current` is the 1B spec (mlx-community/gemma-3-1b-it-4bit,
+revision 2d44e83d…, 8 files, 771,860,282 B total, weights
+732,577,304 B pinned by SHA-256 229f1dfe…) on EVERY device.
+The 270M spec was removed from the catalogue outright — no code
+path can select it. Every consumer reads the forwarded
+accessors, so the Models-screen Download button (writing model
+downloads ONLY via Models; Create still parks with the pointer
+— André's standing rule), the songwriter's memory preflight
+(derived from the active spec's weights size), storage
+accounting and the FailureDiagnostics file inventory all follow
+with no call-site changes. iPad behaviour unchanged (already
+1B). User-facing names are the 1B's everywhere ("Gemma 3 1B IT
+(MLX 4-bit)", "about 0.8 GB" / "≈ 0.8 GB").
+
+PROMPT. The songwriter's small-tier branch is deleted: every
+device uses GemmaPersona.prompt / instructions(for:) /
+repairPrompt — the pre-Build 17 1B path, byte-identical.
+GemmaPersona.simplePrompt / simpleInstructions /
+simpleRepairPrompt are removed from SongParser.swift. Build
+19's salvage parser stays untouched as the safety net, as do
+Copy diagnostics, tap-time share validation, raw-output saving
++ the "What the model wrote" view, and failure diagnostics.
+
+ORPHANED 270M. A 270M folder (Models/gemma-3-270m-it-4bit) and
+its state file (gemma-download-state-270m.json) downloaded
+under Builds 17–19 are never referenced again: isDownloaded,
+the downloader, the preflight, accounting and the diagnostics
+inventory all read `current` (= the 1B). Nothing is deleted —
+automatic deletion was not authorised — the ~190 MB simply sits
+ignored; Models presents the 1B as the writing model to
+download. GemmaBundle was extracted to its own GemmaBundle
+.swift (pure Foundation) so the catalogue is host-testable;
+GemmaDownloader.swift keeps the downloader class.
+
+TESTS (host, local Swift 6.2 toolchain): NEW
+GemmaCatalogueTests 11/11 (current == the 1B spec; forwarded
+repoID / displayName / size labels / directory; the verified 1B
+file pins incl. weights SHA-256; total 771,860,282 B; no
+270M-only chat_template.jinja in the active list — compiled
+against the shipping GemmaBundle.swift + DownloadSource.swift
+with a documented ModelBundles stand-in for the one member the
+catalogue touches); TrustLogicTests 101 PASS / 0 FAIL (Build 17
+size-label section updated: the iPhone surface carries the 1B
+label again); SongParserTests 179 PASS / ALL PASS;
+FailureDiagnosticsTests 19/19; DiagnosticsShareTests 26/26;
+SourceRacingTests 36 PASS; all 26 app Swift files parse clean.
+
+RELEASE RECORD. Code pushed BEFORE building: songspike 8ab93db,
+ci mirror 65a0374 (Sources/Tests trees verified identical).
+CI run 49007158634 on songspike-ci main — SUCCESS (14m5s).
+Artifact checks: arm64 Mach-O; bundle com.andrepato.songspike;
+Cmlx default.metallib exactly 2,388,216 B; binary contains
+"gemma-3-1b-it-4bit" and ZERO occurrences of "gemma-3-270m" and
+of the simple-tier prompt symbols. CI log "dSYM OK: uuid
+97412709-F6B0-3364-967B-DDDFB7240403, 1021 compile units, 241M"
+— app LC_UUID == dSYM UUID == 97412709-… (read locally from
+both Mach-O files). prepare_spike.py 20; signed ONCE with the
+printed zsign command WITHOUT -e; seal verified slot-by-slot
+(verify_seal.py: all special slots, 12,381 code pages,
+CodeResources — SEAL VALID); CFBundleVersion 20. Uploaded the
+Payload-only IPA (12,336,369 B) via upload_spike.py
+(BUILD="20"): buildUpload 2c89c778-fcde-4aad-8ba1-f77c2453ab6c,
+assetDeliveryState COMPLETE, zero errors/warnings. Live ASC
+API: processingState VALID, version 20, expired false,
+usesNonExemptEncryption false. Internal Testers assigned and
+the build is in the group's builds list (verified via API);
+André's tester state INSTALLED (verified via API). dSYM
+preserved: CI artifact + spike-app-build/SongSpike.app.dSYM +
+stage20/Symbols/ (Symbols upload NOT attempted — the API route
+rejects it with 90171; Transporter remains a separate,
+un-ordered step).
+
+One process incident, recovered in full: the first mirror sync
+used rsync --delete from spike-app-build into ci-repo, which
+deleted ci-repo's .git directory and its .github/.gitignore
+(neither exists in the source tree). The songspike-ci remote was
+untouched; .git, .github and .gitignore were restored from a
+fresh clone of the remote, the tree diff was verified to be
+exactly the Build 20 change set, and the mirror commit 65a0374
+was made from the restored repo. No commit or file was lost.
+
+DEVICE VERDICT PENDING — André: TestFlight → SongSpike →
+update to Build 20 → Models → Download the writing model (the
+1B, ≈ 0.8 GB; the 270M left on the phone is ignored, nothing to
+delete) → Create → pick a style: the 1B writes the song. If
+anything still fails, Diagnostics → "Last failure" + "What the
+model wrote" + Copy diagnostics are the evidence trail.

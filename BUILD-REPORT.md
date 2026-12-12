@@ -2957,3 +2957,132 @@ update to Build 20 → Models → Download the writing model (the
 delete) → Create → pick a style: the 1B writes the song. If
 anything still fails, Diagnostics → "Last failure" + "What the
 model wrote" + Copy diagnostics are the evidence trail.
+
+## Build 21 — a stopped run records WHO stopped it: the "Cancelled from the UI" elimination label is gone (2026-12-12), SHIPPED VALID
+
+WHY. André's Build 20 run #4 (iPhone 13 / iPhone14,5,
+2026-12-12T18:44:02Z, int4, 60 s, cold) stopped 57 s in, during
+the performing stage, and the measurement row recorded
+"Cancelled from the UI." André, verbatim: "It was not me that
+cancelled it." The writing step had succeeded (the 1B wrote
+"Steel & Silence", parsed, chain advanced); the app was alive
+afterwards (diagnostics readable/shareable); peak 2,071 MB of
+a ≈2,462 MB limit; thermal nominal→nominal.
+
+INVESTIGATION — every path to that row, proven from the code.
+The row is written only by runEnginePhase's teardown; its
+"CancellationError" catch assigned the note by ELIMINATION:
+background-stop bit set ⇒ the background note, otherwise
+"Cancelled from the UI." The engine's CancellationError can
+only come from MLXACEStepEngine's checkpoint polling the
+shared CancellationFlag: the vendored ACEStepCore pipeline is
+synchronous (no internal Tasks), the adapter's engine task is
+Task.detached with a discarded handle, the chain/engine Tasks
+in the view model are unstructured and owned by the root
+@StateObject view model, and there is no onDisappear, no
+.task, and no scenePhase handler anywhere in the app — view
+lifecycle and tab switches cannot cancel a run. The
+BGContinued expiration handler only detaches the download
+pill and never touches the flag (and the create chain submits
+no BGContinued task since Build 11); the background-task
+drain expiration only ends the assertion; no memory, thermal
+or watchdog observer touches the flag (none exist for
+generation). The flag had exactly TWO setters:
+cancel() ← cancelGeneration() ← the two SwiftUI Cancel
+buttons (CreateView progress section; RunStatusBanner on the
+Models/Songs tabs), and requestBackgroundStop() ← the
+didEnterBackground observer. A background stop is EXCLUDED
+for run #4 by its own row (it would have carried the
+background note and the explained-stopped feedback). What
+remains is the flag's user-cancel bit, set through
+cancelGeneration() — most plausibly an inadvertent tap on a
+Cancel control (the Create one is a row-wide Form button; the
+banner's sits beside the tab bar during a run) — but Build 20
+recorded NO provenance (no source, no timestamp) for the
+flag, so which invocation fired is UNPROVABLE from the
+evidence the app kept. That is the bounded verdict: the
+provable defect is the labelling, which stated as fact
+something no code had recorded.
+
+FIX. (1) CancellationFlag records its stop source atomically
+with the bit — RunStopSource (userCancelCreate /
+userCancelBanner / backgroundStop / unrecorded), first stop
+wins, plus the timestamp; reset() clears all three.
+(2) RunStopLabelling (pure, host-tested): the run row's
+outcome + note derive ONLY from the recorded source —
+user sources ⇒ outcome "cancelled" + a note naming the user
+and the surface; background/unrecorded ⇒ outcome
+"interrupted", and an unrecorded stop's note explicitly
+refuses the user-cancel label ("NOT labelled a user cancel").
+The stage readout follows ("Interrupted", not "Cancelled").
+(3) Both Cancel buttons now CONFIRM first
+(confirmationDialog "Stop making this song?"); only the
+confirmed action calls cancelGeneration(source:), so a stray
+tap can no longer kill a run, and a real cancel carries its
+surface as its source. (4) Every stopped run — performing OR
+writing stage — persists an InterruptionRecord (new
+InterruptionDiagnostics.swift, mirroring FailureDiagnostics:
+interruption-diagnostics.jsonl + last-interruption.json):
+stage, stage label reached, recorded source, memory, device.
+Shown in Diagnostics as "Last interruption" (+ detail
+disclosure), included in Copy diagnostics ("LAST
+INTERRUPTION" section), and shareable via the diagnostics
+file catalogue. Writing-stage stops record too, with the
+truthful stage word. Run ownership did NOT move — it was
+already outside the view lifecycle (proven above); the
+within-control teardown paths were the unrecorded flag and
+the one-tap Cancel rows, and both are fixed. Writing tier,
+parser, and share/copy behaviour otherwise unchanged.
+
+TESTS (host, local Swift 6.2 toolchain): NEW
+InterruptionDiagnosticsTests 31/31 — every source's note +
+outcome (incl. the unrecorded note refusing the user-cancel
+label and the Build 20 label string being gone), flag
+provenance (recorded with the bit, first-stop-wins both
+directions, reset clears), record round-trip + JSONL/latest
+persistence. DiagnosticsShareTests ALL PASS (assemble +
+catalogue extended: interruption payload section, cold
+"No interruption recorded.", interruption-diagnostics.jsonl
+listed when present); FailureDiagnosticsTests 19/19;
+SongParserTests 179 PASS; SourceRacingTests 36 PASS;
+TrustLogicTests 101 PASS; GemmaCatalogueTests ALL PASS;
+27/27 app Swift files parse clean.
+
+RELEASE RECORD. Code pushed BEFORE building: songspike
+23bb206, ci mirror b63e3f1 (Sources/Tests trees verified
+identical). CI run 49012804057 on songspike-ci main —
+SUCCESS (19m36s). Artifact checks: arm64 Mach-O; bundle
+com.andrepato.songspike; Cmlx default.metallib exactly
+2,388,216 B; binary contains "interruption-diagnostics",
+"Last interruption", the unrecorded-refusal note and
+"gemma-3-1b-it-4bit", ZERO occurrences of "gemma-3-270m".
+CI log "dSYM OK: uuid 3995FD8A-745A-3931-8A89-7D104F4CEE7F,
+1022 compile units, 241M" — app LC_UUID == dSYM UUID ==
+3995FD8A-… (read locally from both Mach-O files).
+prepare_spike.py 21; signed ONCE with the printed zsign
+command WITHOUT -e; seal verified slot-by-slot (verify_seal
+.py: all special slots, 12,404 code pages, CodeResources —
+SEAL VALID), and re-verified from the Payload-only IPA's own
+extraction (SongSpike-21-payload.ipa, 12,358,227 B).
+Upload via upload_spike.py (BUILD="21"): buildUpload
+177a5389-83d6-45aa-b297-f02112a002a6, assetDeliveryState
+COMPLETE, zero errors/warnings. Live ASC API:
+processingState VALID, version 21, expired false,
+usesNonExemptEncryption false (finalize's PATCH 409 = the
+value was already set, as on prior builds). Internal
+Testers assigned (204) and the build is in the group's
+builds list (verified via API); André's tester state
+INSTALLED (verified via API). dSYM preserved: CI artifact +
+spike-app-build/SongSpike.app.dSYM + stage21/Symbols/
+(Symbols upload NOT attempted — the API route rejects it
+with 90171; Transporter remains a separate, un-ordered
+step).
+
+ANDRÉ'S STEPS: TestFlight → SongSpike → update to Build 21
+→ Create → pick a style → let the full 60 s song run on the
+iPhone 13 without touching anything. If it stops again,
+Diagnostics → "Last interruption" now names the recorded
+source (a confirmed Cancel tap and which button, the app
+leaving the foreground, or an unrecorded source) — paste the
+Copy diagnostics text into chat and the interrupter is
+provable from the paste alone.

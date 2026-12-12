@@ -3086,3 +3086,144 @@ source (a confirmed Cancel tap and which button, the app
 leaving the foreground, or an unrecorded source) — paste the
 Copy diagnostics text into chat and the interrupter is
 provable from the paste alone.
+
+## Build 22 — the footprint fix: phone-tier MLX cache ceiling 1 GiB → 128 MiB (2026-12-12), SHIPPED VALID
+
+WHY. Two more Build 20 device reports landed while Build 21
+was in flight. (1) A SECOND run on the iPhone 13 DIED mid-run
+— no graceful cancel: the next launch's banner read "Previous
+run was killed — Process died mid-run (leftover
+run-inprogress.json). Last stage plan, footprint 2384 MB,
+limit ≈ 2462 MB, app state inactive. mlx-swift 0.32.3."
+(2) André, verbatim: "App freezes in plan and the crashes" —
+the app freezes in the plan stage, then crashes. Build 21's
+truthful-labelling work stands; this build is the footprint
+half of the same hunt.
+
+THE FOOTPRINT STORY (phone tier = int4, iPhone 13, per-app
+limit ≈2,462 MB with the increased-memory entitlement).
+Weights by stage, from ENGINE-NOTES.md + the pipeline's
+Build 5/7 load/release sequencing (each model loads just in
+time and is released, with a cache clear, before the next):
+  plan    planner int4 1.7 GB resident — the FIRST engine
+          stage; Gemma is provably fully out of memory before
+          the engine loads (GemmaSongwriter's withLoadedModel
+          scope + clearCache on both paths).
+  codes   same planner, still in the plan stage.
+  text    text encoder bf16 1.1 GB ALONE (Build 7 peak cut:
+          its two embeddings are evaluated, it is released,
+          and only then does the DiT load).
+  denoise DiT turbo bf16 — a 4.5 GB bundle on EVERY tier (only
+          the planner is quantised per tier); its pages stream
+          through the ≈2.46 GB budget via mmap.
+  decode  VAE fp32 0.6 GB, 128-frame windows (the engine
+          author's measured −1.4 GB decode-peak cut, Build 5).
+Against that: run #4's whole-run peak was 2,071 MB, and the
+killed run died at PLAN — the lightest stage — at 2,384 MB,
+~78 MB from the limit. The plan stage's live weights are
+~1.7 GB; the remaining ~0.68 GB is app/MLX baseline, planner
+prefill activations/KV — and the MLX BUFFER CACHE, which the
+adapter capped at 1 GiB for every tier (the iPad measurement
+value). The cache holds freed buffers that still count in
+phys_footprint; within a stage (stage boundaries already
+clear it) it may retain up to the cap. On the phone that
+allowance alone was ~40% of the entire budget.
+
+THE FREEZE. The plan stage does NO heavy work on the main
+actor — proven from the code: the pipeline runs on
+Task.detached(priority: .userInitiated) inside
+MLXACEStepEngine.generate; progress hops to the main actor
+are throttled; the 250 ms ticker's main-actor work is a
+footprint sample, a statfs and a once-a-second small JSON
+snapshot write. The freeze André sees is the memory
+saturation itself: at ~97% of the limit the VM subsystem
+compresses and thrashes mmap'd weight pages, starving every
+thread including the UI's, and the plan stage is simply the
+first heavy stage — its prefills are also the run's first GPU
+work and first on-device JIT compiles (the pipeline's own
+Build 7 note). Freeze → jetsam kill at plan is one event, not
+two. The killed run's "app state inactive" fits the same
+picture: an inactive app (a notification, Control Center, a
+lock transition) sits in a lower jetsam priority band, so a
+perturbation that a foreground app at 97% might survive ends
+an inactive one. Run #4's disputed "cancel" and this kill are
+two faces of one condition: on the 4 GB phone the int4 music
+stage runs with essentially NO margin from the first stage
+on, so any perturbation — a stray tap on a one-tap Cancel
+row, an inactive transition, another process's pressure —
+ends the run; through Build 20 each ending was mislabelled
+or silent. Build 21 fixed the labels; this build attacks
+the margin.
+
+FIX (the provable part). PlannerTier.mlxCacheLimitBytes:
+int4 (phone) 128 MiB, int8 (iPad) unchanged at the measured
+1 GiB; the adapter sets the tier's value at every run start.
+The cache component of the phone footprint is now bounded at
+128 MB instead of up to 1,024 MB — up to ~896 MB of ceiling
+returned on exactly the component that can grow without any
+live model growing. Cost: more reallocation (speed, never
+correctness — MLX reallocates on demand); accepted on a tier
+that dies at 97%. NOT changed, deliberately: DiT at-load
+quantisation (ditBits exists in the pipeline but has never
+been quality-gated, and quantising a 4.5 GB bf16 DiT at load
+inside a 2.46 GB budget is itself a peak risk — shipping it
+blind would be a guess, not a fix); the planner, the VAE
+chunking and the stage sequencing are the vendored engine's
+measured design already.
+
+THE HONEST CEILING. What remains after this fix is the live
+working set itself: ~1.7 GB of planner at plan, a bf16 DiT
+streaming through denoise, on a 4 GB device whose per-app
+limit is ≈2.46 GB. If a Build 22 run still dies at plan near
+the old footprint, the cache theory is falsified by André's
+own paste (the run-in-progress snapshot records stage,
+footprint, limit, app state and per-stage peaks) and the
+conclusion becomes: the int4 tier as configured does not fit
+the iPhone 13 with margin, and the next lever is a smaller
+planner (the 0.6B lite planner exists in the engine) or DiT
+quantisation — either is a quality decision for André, not
+a silent change.
+
+TESTS: NEW TierMemoryTests 5/5 (int4 = 128 MiB and <6% of
+the phone limit; int8 stays 1 GiB; ordering; planner bits
+unchanged). All prior suites green: InterruptionDiagnostics
+31/31, FailureDiagnostics 19/19, SongParser 179,
+DiagnosticsShare ALL PASS, SourceRacing 36, TrustLogic 101,
+GemmaCatalogue ALL PASS; all app Swift files parse clean.
+
+RELEASE RECORD. Code pushed BEFORE building: songspike
+213fcfa, ci mirror a8d08d3. CI run 49015942893 on
+songspike-ci main — SUCCESS (25m). Artifact checks: arm64
+Mach-O; bundle com.andrepato.songspike; Cmlx
+default.metallib exactly 2,388,216 B; Build 21's interruption
+strings present; "gemma-3-1b-it-4bit" present, ZERO
+"gemma-3-270m". CI log "dSYM OK: uuid
+CE999C98-C992-33E9-B6A8-C20F750CB168, 1022 compile units,
+241M" — app LC_UUID == dSYM UUID == CE999C98-… (read locally
+from both Mach-O files). prepare_spike.py 22; signed ONCE
+with the printed zsign command WITHOUT -e; seal verified
+slot-by-slot (verify_seal.py: all special slots, 12,404 code
+pages, CodeResources — SEAL VALID), and re-verified from the
+Payload-only IPA's own extraction (SongSpike-22-payload.ipa,
+12,359,088 B). Upload via upload_spike.py (BUILD="22"):
+buildUpload 8f2a2298-4051-4ee4-a4a6-ce31a64b3c11,
+assetDeliveryState COMPLETE, zero errors/warnings. Live ASC
+API: processingState VALID, version 22, expired false,
+usesNonExemptEncryption false. Internal Testers assigned
+(204) and the build is in the group's builds list (verified
+via API); André's tester state INSTALLED (verified via
+API). dSYM preserved: CI artifact +
+spike-app-build/SongSpike.app.dSYM + stage22/Symbols/
+(Symbols upload NOT attempted — 90171; Transporter remains
+a separate, un-ordered step). Build 21 (VALID, shipped
+earlier today) is superseded by this build, which contains
+all of Build 21's labelling work unchanged.
+
+ANDRÉ'S STEPS: TestFlight → SongSpike → update to Build 22
+→ Create → pick a style → let the full 60 s song run on the
+iPhone 13 without touching anything. Three outcomes, all now
+evidenced: it completes (the margin held); it stops —
+Diagnostics → "Last interruption" names the recorded source;
+it dies — the next launch's killed-run banner + row give the
+stage and footprint at death, which will show whether the
+plan-stage footprint actually dropped.

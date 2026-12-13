@@ -78,6 +78,15 @@ public final class Planner {
             constraint.configure(phase: "cot", stopAtReasoning: true, targetDuration: nil, userMetadata: userMetadata,
                                  skipCaption: !settings.useCotCaption, skipLanguage: !settings.useCotLanguage)
             constraint.enabled = settings.constrainedDecoding
+            // BUILD 27: mark the prefill boundary — the phase's
+            // first forward is the run's first GPU touch of the
+            // planner weights, and through Build 26 it hid under
+            // the "load-planner" label (a Build 26 phone run died
+            // there, sampled 628 MB below the limit; the record
+            // could not separate "loading weights" from "first
+            // forward"). The next beat ("plan") fires only after
+            // the first sampled token, i.e. after prefill.
+            progress?("prefill", 0, 1)
             let ids = try generate(prompt: encode(prompt), unconditional: nil, cfgScale: 1.0, settings: settings,
                                    maxNewTokens: maxNewTokens(targetDuration: targetDuration, phase: "cot"), checkpoint: checkpoint) { progress?("plan", $0, $1) }
             cotText = tokenizer.decode(ids)
@@ -97,6 +106,9 @@ public final class Planner {
         constraint.configure(phase: "codes", stopAtReasoning: false, targetDuration: target, userMetadata: UserMetadata(),
                              skipCaption: true, skipLanguage: true, promptContainsThinkEnd: prompt.contains("</think>"))
         constraint.enabled = settings.constrainedDecoding
+        // BUILD 27: same prefill boundary as phase 1 (see above) —
+        // the codes phase prefills TWO prompts (cond + uncond, CFG).
+        progress?("prefill", 0, 1)
         let ids = try generate(prompt: encode(prompt), unconditional: settings.cfgScale > 1 ? encode(uncond) : nil, cfgScale: settings.cfgScale,
                                settings: settings, maxNewTokens: maxNewTokens(targetDuration: target, phase: "codes"), checkpoint: checkpoint) { progress?("codes", $0, $1) }
         let codes = ids.compactMap { id -> Int? in

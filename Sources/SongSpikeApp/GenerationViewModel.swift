@@ -537,7 +537,12 @@ final class GenerationViewModel: ObservableObject {
                 durationSeconds: leftover.durationSeconds,
                 coldOrWarm: "cold",
                 wallSeconds: leftover.updatedAt.timeIntervalSince(leftover.startedAt),
-                peakMemoryMB: leftover.stagePeakMB.values.max() ?? leftover.footprintMB,
+                // Build 27: the peak-hold field (highest 250 ms
+                // sample ever taken) outranks the per-stage peaks
+                // when present — it is the number that can convict
+                // a sub-second load spike. Build ≤26 leftovers may
+                // carry neither, so fall back as before.
+                peakMemoryMB: Self.killedRowPeakMB(leftover),
                 thermalBefore: leftover.thermalState,
                 thermalAfter: leftover.thermalState,
                 batteryBeforePercent: nil,
@@ -1109,7 +1114,8 @@ final class GenerationViewModel: ObservableObject {
                                 self.inProgress.update(
                                     stage: beat.stage,
                                     footprintMB: self.liveMemoryMB,
-                                    availableMB: self.availableMemoryMB)
+                                    availableMB: self.availableMemoryMB,
+                                    stagePeaks: self.stagePeakMB)
                             }
                             self.stageLabel = beat.stage
                             self.stageFraction = beat.fraction
@@ -1446,6 +1452,7 @@ final class GenerationViewModel: ObservableObject {
                 let written = try await songwriter.writeSong(
                     documentsDirectory: documents,
                     style: style,
+                    mlxCacheLimitBytes: tier.mlxCacheLimitBytes,
                     cancellation: cancellation,
                     stage: { [weak self] label in
                         Task { @MainActor in
@@ -1762,10 +1769,27 @@ final class GenerationViewModel: ObservableObject {
         availableMemoryMB = MemorySampler.megabytes(MemorySampler.availableBytes())
         // Build 5 (fix 1): per-second in-progress snapshot writes
         // (the ticker itself runs at 250 ms for the UI readouts).
-        if isGenerating, Date().timeIntervalSince(lastRecorderWrite) >= 1 {
+        // Build 27: during load stages the write throttle drops to
+        // every tick — load bursts are exactly where a kill lands
+        // between 1 Hz writes (the load-planner death) — and every
+        // write now merges the 250 ms in-memory stage peaks, so the
+        // persisted record is peak-hold, not write-tick-sampled.
+        let inLoadStage = stageLabel.hasPrefix("load-") || stageLabel == "prefill"
+        let writeInterval: TimeInterval = inLoadStage ? 0 : 1
+        if isGenerating, Date().timeIntervalSince(lastRecorderWrite) >= writeInterval {
             lastRecorderWrite = Date()
-            inProgress.update(stage: stageLabel, footprintMB: liveMemoryMB, availableMB: availableMemoryMB)
+            inProgress.update(stage: stageLabel, footprintMB: liveMemoryMB,
+                              availableMB: availableMemoryMB, stagePeaks: stagePeakMB)
         }
+    }
+
+    /// Build 27: the killed row's peak — the snapshot's peak-hold
+    /// (250 ms samples) when the dead process recorded one, else
+    /// the best per-stage peak, else the last footprint.
+    private static func killedRowPeakMB(_ leftover: RunInProgressSnapshot) -> Double {
+        let held = max(leftover.stagePeakMB.values.max() ?? 0,
+                       leftover.peakFootprintMB ?? 0)
+        return held > 0 ? held : leftover.footprintMB
     }
 
     // MARK: - Helpers

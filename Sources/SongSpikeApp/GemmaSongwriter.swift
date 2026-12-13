@@ -219,6 +219,7 @@ final class GemmaSongwriter: @unchecked Sendable {
     func writeSong(
         documentsDirectory: URL,
         style: SongStyle,
+        mlxCacheLimitBytes: Int,
         cancellation: CancellationFlag,
         stage: @escaping @Sendable (String) -> Void
     ) async throws -> WrittenSong {
@@ -270,6 +271,7 @@ final class GemmaSongwriter: @unchecked Sendable {
                 fallbackCaption: style.captionTags,
                 temperature: temperature,
                 documentsDirectory: documentsDirectory,
+                mlxCacheLimitBytes: mlxCacheLimitBytes,
                 cancellation: cancellation,
                 stage: stage,
                 samplePeak: samplePeak,
@@ -405,12 +407,27 @@ final class GemmaSongwriter: @unchecked Sendable {
         fallbackCaption: String,
         temperature: Float,
         documentsDirectory: URL,
+        mlxCacheLimitBytes: Int,
         cancellation: CancellationFlag,
         stage: @escaping @Sendable (String) -> Void,
         samplePeak: @escaping @Sendable () -> Void,
         substep: WritingSubstep
     ) async throws -> WrittenSong {
         stage("Writing song…")
+        // Build 27: the tier cache ceiling applies to the WRITING
+        // phase too. Through Build 26 the only setCacheLimit call
+        // sat inside the engine adapter, which runs after writing —
+        // so on a cold launch the Gemma phase ran under mlx-swift's
+        // default cache limit (the memory-limit default, 1.5× the
+        // Metal recommended working set — multiple GB on this
+        // device class), and freed Gemma buffers could sit in the
+        // cache up to that allowance for the whole writing stage.
+        // The unload-time clearCache() still emptied the pool
+        // before the engine phase, so this never carried into a
+        // load stage — but the writing stage's own peak ran under
+        // the same dead-buffer defect Build 22 fixed for the
+        // engine. Same value, both phases, from chain start.
+        ACEStepMemory.setCacheLimit(bytes: mlxCacheLimitBytes)
         GemmaErrorRecorder.beginRun(documentsDirectory: documentsDirectory)
         do {
             let song = try await withErrorHandler({ message in

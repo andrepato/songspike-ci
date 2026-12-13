@@ -33,6 +33,15 @@ struct RunInProgressSnapshot: Codable, Sendable {
     var thermalState: String
     var appState: String
     var stagePeakMB: [String: Double]
+    /// Build 27: peak-hold footprint across the whole run — the
+    /// highest 250 ms sample the view model ever took, merged into
+    /// the snapshot at every write. Through Build 26 the persisted
+    /// record carried only the values seen at the 1 Hz write ticks:
+    /// a sub-second load spike (the load-planner death, sampled
+    /// 1,834 MB against a ≈2,462 MB limit) could rise and kill
+    /// between writes and leave no trace in the record. Optional so
+    /// a Build ≤26 leftover still decodes (nil = not recorded).
+    var peakFootprintMB: Double? = nil
 }
 
 final class RunInProgressRecorder: @unchecked Sendable {
@@ -56,14 +65,21 @@ final class RunInProgressRecorder: @unchecked Sendable {
             durationSeconds: durationSeconds, stage: stage,
             footprintMB: footprint, availableMB: available,
             memoryLimitMB: footprint + available,
-            thermalState: DeviceInfo.thermalStateName(ProcessInfo.processInfo.thermalState),
+            thermalState: Self.thermalStateName(),
             appState: Self.appStateName(), stagePeakMB: [stage: footprint]
         )
         lock.unlock()
         persist()
     }
 
-    func update(stage: String, footprintMB: Double, availableMB: Double) {
+    /// `stagePeaks` is the view model's in-memory per-stage peak
+    /// map, sampled every 250 ms (Build 27): merging it here means
+    /// the PERSISTED record holds the highest sample ever taken,
+    /// not just the values that happened to coincide with a write
+    /// tick — a spike caught at 250 ms survives in the record even
+    /// when the process dies before the next scheduled write.
+    func update(stage: String, footprintMB: Double, availableMB: Double,
+                stagePeaks: [String: Double] = [:]) {
         lock.lock()
         guard var s = snapshot else { lock.unlock(); return }
         s.updatedAt = Date()
@@ -71,9 +87,14 @@ final class RunInProgressRecorder: @unchecked Sendable {
         s.footprintMB = footprintMB
         s.availableMB = availableMB
         s.memoryLimitMB = footprintMB + availableMB
-        s.thermalState = DeviceInfo.thermalStateName(ProcessInfo.processInfo.thermalState)
+        s.thermalState = Self.thermalStateName()
         s.appState = Self.appStateName()
         s.stagePeakMB[stage] = max(s.stagePeakMB[stage] ?? 0, footprintMB)
+        for (peakStage, peak) in stagePeaks {
+            s.stagePeakMB[peakStage] = max(s.stagePeakMB[peakStage] ?? 0, peak)
+        }
+        s.peakFootprintMB = max(s.peakFootprintMB ?? 0, footprintMB,
+                                s.stagePeakMB.values.max() ?? 0)
         snapshot = s
         lock.unlock()
         persist()
@@ -111,6 +132,18 @@ final class RunInProgressRecorder: @unchecked Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(RunInProgressSnapshot.self, from: data)
+    }
+
+    /// The thermal read, routed through one helper (Build 27) so
+    /// this file compiles on the Linux host for SnapshotPeakTests —
+    /// `ProcessInfo.thermalState` is Darwin-only. On device the
+    /// value is exactly what it always was.
+    private static func thermalStateName() -> String {
+        #if canImport(Darwin)
+        return DeviceInfo.thermalStateName(ProcessInfo.processInfo.thermalState)
+        #else
+        return "unknown"
+        #endif
     }
 
     private static func appStateName() -> String {

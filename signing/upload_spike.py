@@ -26,7 +26,7 @@ from asc_spike import req  # noqa: E402  (provides req(method, path, body))
 
 APP_ID = "6835599455"
 VERSION = "1.0.0"
-BUILD = "22"
+BUILD = "26"
 TESTER_EMAIL = "andre.pato@gmail.com"
 TESTER_FIRST = "André"
 TESTER_LAST = "Oliveira"
@@ -94,17 +94,31 @@ def find_build():
 
 
 def poll(timeout_s=1800):
+    # A rejected upload (e.g. 90171, dSYM Symbols/ in the IPA —
+    # Build 23, 2026-12-13) may never create a build record, so
+    # "no record yet" must be printed, not silently looped over:
+    # that silence masked the rejection for ~45 minutes.
     t0 = time.time()
     while time.time() - t0 < timeout_s:
         b = find_build()
+        elapsed = int(time.time() - t0)
         if b:
             state = b["attributes"].get("processingState")
-            print("processingState:", state, "build id:", b["id"], flush=True)
+            print(f"[{elapsed}s] processingState:", state,
+                  "build id:", b["id"], flush=True)
             if state in ("VALID", "INVALID"):
                 print(json.dumps(b["attributes"], indent=1)[:1200])
                 return b
+        else:
+            print(f"[{elapsed}s] no build record for build {BUILD} yet "
+                  "— still processing, or the upload was rejected "
+                  "before a record existed (check for 90171 / "
+                  "Symbols in the IPA)", flush=True)
         time.sleep(30)
-    sys.exit("poll timed out")
+    sys.exit(f"poll timed out after {timeout_s}s with no VALID/INVALID "
+             f"state for build {BUILD} — treat as a likely rejected "
+             "upload, not as 'still processing'; check the IPA is "
+             "Payload-only and query ASC directly")
 
 
 def finalize(build_id: str):

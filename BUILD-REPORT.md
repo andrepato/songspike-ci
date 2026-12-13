@@ -3630,3 +3630,129 @@ line names the removed folders. If a run is wanted after
 that, the Build 24 test still stands: Create → full 60 s run
 on the iPhone 13; finishing = fit verdict, sound = his
 ear-gate.
+
+## Build 26 — degraded-source failover: a crawling source no longer rides for hours (2026-12-13), SHIPPED VALID
+
+WHY. André's Build 25 screenshot (iPhone 13, fresh install
+after he deleted/reinstalled the app — so the full 6.23 GB /
+39-file set download was expected, NOT a Build 24/25
+invalidation; that hunt was closed on his word): "Downloading:
+Turbo model / model.safetensors — 0% — 27.3 MB of 6.23 GB —
+Source: hf-mirror.com — 2.3 MB/s — Speed: 0.2 MB/s — about
+10.4 h left". His question: "App still takes 6Gb — any
+optimization possible without loosing quality" (the ~6–7 GB
+floor answer stands; this build fixes the SPEED, not the size).
+
+DIAGNOSIS (proven from the code, ModelDownloader.swift /
+DownloadSource.swift):
+- The Build 10 source race ran exactly once per run:
+  resolveRunSource is called only from activateRun (run start)
+  and noteSourcePreferenceChanged (manual override). Nothing
+  re-measured a source mid-run, ever.
+- The probe is a burst sample: a ranged GET of the FIRST
+  8 MiB of the largest incomplete file, timed once
+  (SourceRacer.probe). hf-mirror won André's fresh-install race
+  at 2.3 MB/s on that sample — a number that says nothing
+  about sustained bulk throughput over a 2.6 GB file.
+- The only mid-run health check, the stall watchdog, fires on
+  ZERO byte progress for >60 s. At 0.2 MB/s every delegate
+  callback refreshes lastProgressAt, so it never fired. And by
+  Build 11 design (P0.5), even a re-race would never have
+  moved the LIVE task to a new source.
+- The screenshot's two speeds are different instruments: the
+  "Source: hf-mirror.com — 2.3 MB/s" line is reportedSource =
+  the live task's own host + that source's run-start PROBE
+  speed (persisted race measurement). The "Speed: 0.2 MB/s —
+  about 10.4 h left" line is liveBytesPerSecond, an EMA over
+  the persisted state's byte totals between snapshots; the
+  ETA is remaining/live. Both were honest; only one was
+  current.
+
+THE FIX. New pure policy `SourceFailover` in
+DownloadSource.swift + watchdog wiring in ModelDownloader:
+- The watchdog (5 s cadence) appends the live task's own
+  byte counter to a sample window; the sustained rate is the
+  oldest-to-newest delta over 120 s (needs a ≥60 s span with
+  byte movement, else no verdict).
+- Degraded = sustained < 0.5 MB/s absolute, OR sustained <
+  1/4 of the speed the source was chosen at (its probe).
+  André's numbers (0.2 vs 2.3 MB/s) trip both halves.
+- Gates before a failover race may start: task age ≥120 s,
+  remaining ≥256 MB, no race in flight, 5 min cooldown,
+  max 3 races per run. Foreground only (background-wake
+  probes poison decisions — the Build 11 rule).
+- A switch requires a DIFFERENT source whose FRESH probe
+  beats the sustained rate by ≥2×. On switch: the race
+  result becomes the run source, pending tasks are recreated
+  from it (existing machinery), and the live task is
+  cancelled by producing resume data — that data is bound to
+  the old source, so makeTask discards it and the file
+  restarts from the new source; the error callback restarts
+  the file (new sourceSwitchCancelPending) instead of
+  failing the run. The live file's partial bytes are the
+  priced-in cost of switching; completed, hash-verified
+  files are never touched.
+- First CI compile failed on NSLock use inside the async
+  race (the Build 7 lesson): attempt recording, the
+  in-flight flag and the switch-decision snapshot now go
+  through synchronous locked helpers, like resolveRunSource's
+  existing pattern. No behaviour change.
+
+TESTS (host, local Swift 6.2): SourceRacing 59/59 — 22 new
+SourceFailover checks (sustained-rate windowing incl.
+out-of-window exclusion and nil cases; both degradation
+halves incl. André's exact 0.2/2.3 numbers; every evaluation
+gate; the 2× switch margin incl. the exact-factor edge).
+All existing suites green: StorageCleanup 29/29, TierMemory
+31/31, SongParser, FailureDiagnostics,
+InterruptionDiagnostics, DiagnosticsShare, TrustLogic,
+GemmaCatalogue ALL PASS. 29/29 app sources parse clean.
+
+RELEASE RECORD. Code pushed BEFORE building: songspike
+3bdb577 + fix 2ad94a5, ci mirror 491b3b5 + fix 3a739bc
+(Sources/Tests trees verified identical). CI run
+49155600978 FAILED (the NSLock compile above); CI run
+49157057367 on the fixed tree — SUCCESS (20m). Artifact
+verified: arm64 Mach-O; bundle com.andrepato.songspike;
+Cmlx default.metallib exactly 2,388,216 B; binary carries
+the 4-bit repo ID; the single "gemma-3-270m" string is
+Build 25's cleanup deletion-list entry (expected); dSYM
+UUID 31EA7CCE-2E61-3719-8535-CA73B2E7A3AF == app LC_UUID
+(read locally from both Mach-O files). prepare_spike.py 26;
+signed ONCE with the printed zsign command WITHOUT -e;
+signed entitlements carry
+com.apple.developer.kernel.increased-memory-limit (profile's
+set, verbatim); seal verified slot-by-slot (CodeResources
+entries, special slots 1/2/3/5, all 12,432 code pages —
+SEAL VALID) and re-verified from the IPA's own extraction
+(SongSpike-26-payload.ipa, 12,388,966 B, zero Symbols
+entries). Upload via upload_spike.py (BUILD=26):
+buildUpload bb92b6b2-90ce-4757-bcce-793ad396d983, asset
+COMPLETE with zero errors/warnings; the poll printed "no
+build record yet" for ~185 s, then VALID — no rejection
+occurred and none was masked. Live ASC API: processingState
+VALID, version 26, expired false, usesNonExemptEncryption
+false (finalize PATCH 409 = already set, the known pattern).
+Internal Testers assigned (204) and the build is in the
+group's builds list (verified via API); André's tester
+state INSTALLED (verified via API). internalBuildState
+null right after assignment — the known ASC propagation
+lag. dSYM preserved: CI artifact + spike-app-build/
+artifact26/ + spike-app-build/SongSpike.app.dSYM +
+stage26/Symbols/ (Symbols upload NOT attempted — 90171;
+Transporter remains a separate, un-ordered step). No money
+spent.
+
+ANDRÉ'S TEST: update to Build 26 in TestFlight — the
+in-progress download SURVIVES the update (state + partial
+files live in the app container; only deleting the app
+wipes them, which is what produced the fresh 6.23 GB set).
+Do NOT delete/reinstall. With Build 26 running and the app
+in the foreground, a source sustaining 0.2 MB/s is judged
+degraded within ~2 minutes of a file being in flight; one
+fresh race runs, and if huggingface.co probes ≥2× faster
+the run switches to it — the current file restarts from
+byte 0 on the new source (its ~27 MB is the cost), every
+completed file is kept. If the mirror is genuinely the
+faster source that day, the run stays on it — the race
+decides by measurement, not by preference.

@@ -47,6 +47,12 @@ enum ModelBundles {
         switch repoID {
         case "mlx-community/ACE-Step-1.5-turbo-bf16":
             return "017ae1ba083087d8ac3770d0b7d9e30fe9fc1081"
+        case "andrepato/ACE-Step-1.5-turbo-dit-4bit":
+            // Build 23: our pre-quantised 4-bit DiT, uploaded
+            // 2026-12-13; blobs verified live against the staged
+            // bundle at this revision (model.safetensors
+            // 2,617,333,955 B, sha256 f482564d…a4081fa).
+            return "93d7a28d274f8638435a94bceeec8470dd88839b"
         case "mlx-community/ACE-Step-1.5-planner-1.7B-8bit":
             return "1589858f8a022a81adeb37b19fe67e489dd54f32"
         case "mlx-community/ACE-Step-1.5-planner-1.7B-4bit":

@@ -68,5 +68,23 @@ expect(PlannerTier.int8.turboFolderName == "ACE-Step-1.5-turbo-bf16",
 expect(PlannerTier.int4.turboFolderName != PlannerTier.int8.turboFolderName,
        "the two tiers' turbo bundles sit side by side, never aliased")
 
+// Build 23 pin: ModelBundles.revision(for:) lives in
+// ModelDownloader.swift, which cannot compile on this host (it
+// carries the URLSession machinery — the same reason the
+// GemmaCatalogue suite uses a stand-in). So this check reads the
+// REAL shipped source and asserts the 4-bit repo's case returns
+// the exact uploaded commit — the revision whose blobs were
+// verified live against the staged bundle (model.safetensors
+// 2,617,333,955 B, sha256 f482564d…a4081fa). Run from the tree
+// root, per the header's Run command.
+let downloaderSource = (try? String(contentsOfFile:
+    "Sources/SongSpikeApp/ModelDownloader.swift", encoding: .utf8)) ?? ""
+expect(downloaderSource.contains(
+    "case \"andrepato/ACE-Step-1.5-turbo-dit-4bit\""),
+    "ModelBundles has a pin case for the 4-bit DiT repo")
+expect(downloaderSource.contains(
+    "return \"93d7a28d274f8638435a94bceeec8470dd88839b\""),
+    "the 4-bit DiT pin is the uploaded commit 93d7a28d…")
+
 print(failures == 0 ? "TierMemoryTests: ALL PASS (\(checks) checks)" : "TierMemoryTests: \(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

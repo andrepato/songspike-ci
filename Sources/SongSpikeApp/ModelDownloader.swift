@@ -3,115 +3,9 @@ import Foundation
 import UIKit
 #endif
 
-/// One Hugging Face bundle repo the engine loads. Every tier needs four:
-/// the turbo DiT, one planner, the text encoder and the VAE
-/// (ENGINE-NOTES.md, "Bundles").
-struct BundleRepo: Sendable, Equatable {
-    var repoID: String
-    /// Approximate download size from the HF collection page. Kept for
-    /// reference only — progress display uses the real byte sizes from
-    /// the HF blobs API, never this estimate.
-    var approxMegabytes: Double
-
-    /// Local folder name = last path component of the repo ID.
-    /// Verified 2026-11-16 against the engine source: the pipeline
-    /// never looks bundles up by folder name — the adapter passes
-    /// explicit per-bundle URLs (see MLXACEStepEngine), so the
-    /// downloader's repo-name folders are fine as-is, including the
-    /// text encoder, whose engine-side converter name
-    /// (`Qwen3-Embedding-0.6B-bf16`) differs from its repo name.
-    var folderName: String {
-        repoID.split(separator: "/").last.map(String.init) ?? repoID
-    }
-
-    /// Build 10 (synthesis fix 9): the pinned HF revision every
-    /// download URL for this repo uses.
-    var revision: String { ModelBundles.revision(for: repoID) }
-
-    /// Plain-words label for the download UI ("what is downloading").
-    var displayName: String {
-        if repoID.contains("turbo") { return "Turbo model" }
-        if repoID.contains("planner") { return "Planner" }
-        if repoID.contains("text-encoder") { return "Text encoder" }
-        if repoID.contains("vae") { return "VAE" }
-        return folderName
-    }
-}
-
-enum ModelBundles {
-    /// Build 10 (synthesis fix 9): pinned revisions for every
-    /// bundle repo, verified live against the HF API on
-    /// 2026-11-29. Downloads and plan fetches use
-    /// `resolve/<revision>/…` — never a moving `main`.
-    static func revision(for repoID: String) -> String {
-        switch repoID {
-        case "mlx-community/ACE-Step-1.5-turbo-bf16":
-            return "017ae1ba083087d8ac3770d0b7d9e30fe9fc1081"
-        case "andrepato/ACE-Step-1.5-turbo-dit-4bit":
-            // Build 23: our pre-quantised 4-bit DiT, uploaded
-            // 2026-12-13; blobs verified live against the staged
-            // bundle at this revision (model.safetensors
-            // 2,617,333,955 B, sha256 f482564d…a4081fa).
-            return "93d7a28d274f8638435a94bceeec8470dd88839b"
-        case "mlx-community/ACE-Step-1.5-planner-1.7B-8bit":
-            return "1589858f8a022a81adeb37b19fe67e489dd54f32"
-        case "mlx-community/ACE-Step-1.5-planner-1.7B-4bit":
-            return "a952692042badfc224f41e07769e204c425c58a4"
-        case "mlx-community/ACE-Step-1.5-text-encoder-bf16":
-            return "e765a284adc856556bc66b4f58cbec11ef088e3d"
-        case "mlx-community/ACE-Step-1.5-vae-fp32":
-            return "6c44ae6694bf4611f1bf3f5a495f59ab20b8172a"
-        default:
-            return "main"
-        }
-    }
-
-    static func repos(for tier: PlannerTier) -> [BundleRepo] {
-        [
-            // Build 23: the turbo repo is per-tier — int8 keeps the
-            // upstream bf16 turbo; int4 downloads our pre-quantised
-            // 4-bit DiT (2,617 MB instead of 4,788 MB: the decoder
-            // Linears drop 3,020 MB → 849 MB; the encoder / FSQ /
-            // non-layer remainder stays bf16, exactly as the
-            // engine's own quantizeDiT predicate leaves it).
-            BundleRepo(repoID: tier.turboRepoID, approxMegabytes: tier == .int8 ? 4_500 : 2_617),
-            BundleRepo(repoID: tier.plannerRepoID, approxMegabytes: tier == .int8 ? 2_400 : 1_700),
-            BundleRepo(repoID: "mlx-community/ACE-Step-1.5-text-encoder-bf16", approxMegabytes: 1_100),
-            BundleRepo(repoID: "mlx-community/ACE-Step-1.5-vae-fp32", approxMegabytes: 600),
-        ]
-    }
-
-    /// Application Support/Models — the `bundlesDirectory` handed to the
-    /// engine adapter. One subfolder per repo; both tiers share the
-    /// text-encoder / VAE folders, while planners and (Build 23) the
-    /// turbo bundles sit side by side per tier.
-    /// The adapter resolves the four per-bundle URLs from this root
-    /// (verified against the engine source 2026-11-16).
-    static var modelsDirectory: URL {
-        // Build 10 crash hardening: was a bare `[0]` subscript on
-        // the FileManager URL list — non-empty on any real iOS
-        // install, but a trap is the wrong failure mode for a
-        // download-path accessor used by every bundle operation.
-        let base = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return base.appendingPathComponent("Models", isDirectory: true)
-    }
-
-    static func repoDirectory(_ repo: BundleRepo) -> URL {
-        modelsDirectory.appendingPathComponent(repo.folderName, isDirectory: true)
-    }
-
-    static func isDownloaded(_ repo: BundleRepo) -> Bool {
-        FileManager.default.fileExists(
-            atPath: repoDirectory(repo).appendingPathComponent(".complete").path
-        )
-    }
-
-    static func isTierReady(_ tier: PlannerTier) -> Bool {
-        repos(for: tier).allSatisfy(isDownloaded)
-    }
-}
+// Build 24: BundleRepo + ModelBundles live in ModelBundles.swift
+// (extracted so the catalogue compiles on the host — see that
+// file). This file keeps the downloader machinery only.
 
 enum ModelDownloaderError: Error, CustomStringConvertible {
     case fileListFailed(repoID: String, underlying: String)
@@ -2675,12 +2569,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// Call with lock held. A run must not finish while this is
     /// false: the state can be a partial plan persisted by a process
     /// that died mid-plan-build, and the background refresh is what
-    /// completes it.
+    /// completes it. Build 24: the check itself is ModelBundles'
+    /// pure `planCoversCatalogue` (host-pinned), and the snapshot
+    /// status now consults it too — through Build 23 only this
+    /// finish guard did, which is exactly how a stale plan over an
+    /// old catalogue read as "complete" at launch.
     private func planIsCompleteLocked(tier: PlannerTier) -> Bool {
         guard let tierState = persisted.tiers[tier.rawValue] else { return false }
-        return ModelBundles.repos(for: tier).allSatisfy { repo in
-            tierState.repos.contains { $0.repoID == repo.repoID }
-        }
+        return ModelBundles.planCoversCatalogue(
+            plannedRepoIDs: tierState.repos.map(\.repoID), for: tier)
     }
 
     /// Call with lock held.
@@ -2917,12 +2814,29 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             snapshot.isValidating = true
         }
         snapshot.overallFraction = total > 0 ? Double(downloaded) / Double(total) : 0
-        snapshot.hasResumableState = !running && filesTotal > 0 && filesCompleted < filesTotal
+        // Build 24: completeness is catalogue-relative. A plan
+        // persisted by an older build can list a repo set the
+        // current catalogue has outgrown (Build 23 swapped the
+        // int4 turbo repo): every file in the old plan being
+        // complete still left a catalogue repo never downloaded,
+        // and the file-count status below read .complete — the
+        // view model's modelsReady followed it, the Create guards
+        // passed, and the run died mid-run on the missing bundle.
+        // The plan now only counts as complete when it also
+        // COVERS the catalogue; an uncovered plan degrades to
+        // .paused with resumable state, so readiness derived from
+        // this status can never read true for such a tier. (The
+        // disk-truth gate, ModelBundles.isTierReady, was never
+        // fooled — only this snapshot path was.)
+        let catalogueCovered = PlannerTier(rawValue: tierRaw)
+            .map { planIsCompleteLocked(tier: $0) } ?? false
+        snapshot.hasResumableState = !running && filesTotal > 0
+            && (filesCompleted < filesTotal || !catalogueCovered)
 
         // Truthful status (Build 3): derived from the run's actual
         // state, in priority order — a blocked or failed run never
         // reports as downloading.
-        if filesTotal > 0 && filesCompleted == filesTotal {
+        if filesTotal > 0 && filesCompleted == filesTotal && catalogueCovered {
             snapshot.status = .complete
         } else if let block = spaceBlock {
             snapshot.status = .insufficientSpace(neededBytes: block.needed, availableBytes: block.available)
@@ -2930,7 +2844,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             snapshot.status = .downloading
         } else if let message = lastFailureMessage {
             snapshot.status = .failed(message)
-        } else if filesTotal > 0 && filesCompleted < filesTotal {
+        } else if filesTotal > 0 && (filesCompleted < filesTotal || !catalogueCovered) {
             snapshot.status = .paused
         } else {
             snapshot.status = .idle

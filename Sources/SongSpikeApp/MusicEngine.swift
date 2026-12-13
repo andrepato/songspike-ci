@@ -60,15 +60,17 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
         }
     }
 
-    /// Local folder name for this tier's planner = the repo ID's last
-    /// component. Verified 2026-11-16 against the engine source: these
-    /// are exactly `ACEStepBundles.plannerInt8Name` /
-    /// `plannerInt4Name` in xocialize/mlx-ace-step-swift.
+    /// Local folder name for this tier's planner. Build 24:
+    /// DERIVED from the repo ID by the downloader's exact rule
+    /// (BundleRepo.folderName — last path component), so the
+    /// engine's path and the downloader's written path agree by
+    /// construction; through Build 23 this was a hand-maintained
+    /// literal that merely happened to agree. The derived values
+    /// are unchanged: exactly `ACEStepBundles.plannerInt8Name` /
+    /// `plannerInt4Name` in xocialize/mlx-ace-step-swift
+    /// (verified 2026-11-16 against the engine source).
     var plannerFolderName: String {
-        switch self {
-        case .int8: return "ACE-Step-1.5-planner-1.7B-8bit"
-        case .int4: return "ACE-Step-1.5-planner-1.7B-4bit"
-        }
+        plannerRepoID.split(separator: "/").last.map(String.init) ?? plannerRepoID
     }
 
     /// Build 23: the DiT quantisation this tier asks the engine for.
@@ -102,13 +104,12 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
         }
     }
 
-    /// Local folder name for this tier's turbo bundle = the repo ID's
-    /// last component (the downloader's folder rule).
+    /// Local folder name for this tier's turbo bundle. Build 24:
+    /// derived from the repo ID by the downloader's exact rule
+    /// (see plannerFolderName) — the values are unchanged
+    /// ("ACE-Step-1.5-turbo-bf16" / "ACE-Step-1.5-turbo-dit-4bit").
     var turboFolderName: String {
-        switch self {
-        case .int8: return "ACE-Step-1.5-turbo-bf16"
-        case .int4: return "ACE-Step-1.5-turbo-dit-4bit"
-        }
+        turboRepoID.split(separator: "/").last.map(String.init) ?? turboRepoID
     }
 }
 

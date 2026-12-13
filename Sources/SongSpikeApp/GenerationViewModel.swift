@@ -928,6 +928,12 @@ final class GenerationViewModel: ObservableObject {
             errorMessage = "Wait for the writing-model download / verification to finish before generating."
             return
         }
+        // Build 24: recheck readiness against the disk right
+        // before the guard — the published flag is snapshot-fed
+        // and a stale one must never start a run (the Build 23
+        // stale-plan death: the flag read true over a catalogue
+        // repo that had never been downloaded).
+        refreshModelsReady()
         guard modelsReady else {
             errorMessage = "Model bundles for the \(tier.rawValue) tier are not downloaded yet."
             return
@@ -1268,6 +1274,11 @@ final class GenerationViewModel: ObservableObject {
             }
             return
         }
+        // Build 24: same disk-truth recheck as generate() — the
+        // create chain (createSong's branching, shared with the
+        // permitted pending-intent advance) never trusts the
+        // published flag alone at the moment a run would start.
+        refreshModelsReady()
         guard modelsReady else {
             // The music models come first; their download has its
             // own progress UI in the bundles section. Build 11: the

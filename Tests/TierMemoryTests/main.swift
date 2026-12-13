@@ -1,6 +1,10 @@
 // TierMemoryTests — host tests for the Build 22 per-tier MLX cache
-// ceiling (PlannerTier.mlxCacheLimitBytes) and the Build 23 tier →
-// DiT selection (PlannerTier.ditBits / turboRepoID / turboFolderName).
+// ceiling (PlannerTier.mlxCacheLimitBytes), the Build 23 tier →
+// DiT selection (PlannerTier.ditBits / turboRepoID / turboFolderName),
+// and the Build 24 catalogue guarantees (engine/downloader path
+// agreement + plan-coverage, against the REAL ModelBundles —
+// extracted to ModelBundles.swift in Build 24 so this suite
+// compiles it, following the Build 20 GemmaBundle precedent).
 //
 // Why this exists: through Build 21 the engine adapter capped the
 // MLX buffer cache at 1 GiB on every tier. The cache holds freed
@@ -12,6 +16,7 @@
 //
 // Run:
 //   swiftc Sources/SongSpikeApp/MusicEngine.swift \
+//          Sources/SongSpikeApp/ModelBundles.swift \
 //          Tests/TierMemoryTests/main.swift -o /tmp/TierMemoryTests \
 //     && /tmp/TierMemoryTests
 
@@ -68,23 +73,88 @@ expect(PlannerTier.int8.turboFolderName == "ACE-Step-1.5-turbo-bf16",
 expect(PlannerTier.int4.turboFolderName != PlannerTier.int8.turboFolderName,
        "the two tiers' turbo bundles sit side by side, never aliased")
 
-// Build 23 pin: ModelBundles.revision(for:) lives in
-// ModelDownloader.swift, which cannot compile on this host (it
-// carries the URLSession machinery — the same reason the
-// GemmaCatalogue suite uses a stand-in). So this check reads the
-// REAL shipped source and asserts the 4-bit repo's case returns
-// the exact uploaded commit — the revision whose blobs were
-// verified live against the staged bundle (model.safetensors
-// 2,617,333,955 B, sha256 f482564d…a4081fa). Run from the tree
-// root, per the header's Run command.
-let downloaderSource = (try? String(contentsOfFile:
-    "Sources/SongSpikeApp/ModelDownloader.swift", encoding: .utf8)) ?? ""
-expect(downloaderSource.contains(
+// Build 23 pin, updated in Build 24: ModelBundles moved to
+// ModelBundles.swift, which this suite now compiles for real
+// (below) — but revision(for:) is a switch over string literals,
+// so the pin is still asserted against the REAL shipped source:
+// the 4-bit repo's case must return the exact uploaded commit —
+// the revision whose blobs were verified live against the
+// staged bundle (model.safetensors 2,617,333,955 B, sha256
+// f482564d…a4081fa). Run from the tree root, per the header's
+// Run command.
+let bundlesSource = (try? String(contentsOfFile:
+    "Sources/SongSpikeApp/ModelBundles.swift", encoding: .utf8)) ?? ""
+expect(bundlesSource.contains(
     "case \"andrepato/ACE-Step-1.5-turbo-dit-4bit\""),
     "ModelBundles has a pin case for the 4-bit DiT repo")
-expect(downloaderSource.contains(
+expect(bundlesSource.contains(
     "return \"93d7a28d274f8638435a94bceeec8470dd88839b\""),
     "the 4-bit DiT pin is the uploaded commit 93d7a28d…")
+expect(ModelBundles.revision(for: "andrepato/ACE-Step-1.5-turbo-dit-4bit")
+        == "93d7a28d274f8638435a94bceeec8470dd88839b",
+    "the compiled catalogue returns the pinned 4-bit DiT commit")
+
+// Build 24: path agreement. The engine adapter opens
+// modelsDirectory/<tier folder>; the downloader writes
+// ModelBundles.repoDirectory(repo). Through Build 23 the tier
+// folder names were hand-maintained literals that happened to
+// agree with the downloader's rule; Build 24 derives them from
+// the repo IDs by that same rule. These checks pin the agreement
+// for BOTH tiers and BOTH per-tier bundles, against the real
+// compiled catalogue.
+for tier in PlannerTier.allCases {
+    let turboRepo = ModelBundles.repos(for: tier).first { $0.repoID == tier.turboRepoID }!
+    let plannerRepo = ModelBundles.repos(for: tier).first { $0.repoID == tier.plannerRepoID }!
+    expect(turboRepo.folderName == tier.turboFolderName,
+           "\(tier.rawValue) turbo folder: catalogue rule == engine name")
+    expect(plannerRepo.folderName == tier.plannerFolderName,
+           "\(tier.rawValue) planner folder: catalogue rule == engine name")
+    expect(ModelBundles.repoDirectory(turboRepo).path
+            == ModelBundles.modelsDirectory
+                .appendingPathComponent(tier.turboFolderName).path,
+           "\(tier.rawValue) turbo path: downloader writes where the engine opens")
+    expect(ModelBundles.repoDirectory(plannerRepo).path
+            == ModelBundles.modelsDirectory
+                .appendingPathComponent(tier.plannerFolderName).path,
+           "\(tier.rawValue) planner path: downloader writes where the engine opens")
+}
+
+// Build 24: catalogue coverage — the Build 23 death, pinned. A
+// plan persisted by Build ≤22 names the OLD int4 repo set (bf16
+// turbo); every file in it can be complete while the current
+// catalogue's 4-bit turbo was never downloaded. Coverage must
+// say so; the full current set must cover; the int8 catalogue is
+// byte-for-byte the set every iPad measurement used.
+let int4RepoIDs = ModelBundles.repos(for: .int4).map(\.repoID)
+let int8RepoIDs = ModelBundles.repos(for: .int8).map(\.repoID)
+expect(int4RepoIDs.contains("andrepato/ACE-Step-1.5-turbo-dit-4bit"),
+       "int4 catalogue includes the 4-bit DiT repo")
+expect(int8RepoIDs == [
+    "mlx-community/ACE-Step-1.5-turbo-bf16",
+    "mlx-community/ACE-Step-1.5-planner-1.7B-8bit",
+    "mlx-community/ACE-Step-1.5-text-encoder-bf16",
+    "mlx-community/ACE-Step-1.5-vae-fp32",
+], "int8 catalogue unchanged (the measured iPad set)")
+let staleInt4Plan = [
+    "mlx-community/ACE-Step-1.5-turbo-bf16",
+    "mlx-community/ACE-Step-1.5-planner-1.7B-4bit",
+    "mlx-community/ACE-Step-1.5-text-encoder-bf16",
+    "mlx-community/ACE-Step-1.5-vae-fp32",
+]
+expect(!ModelBundles.planCoversCatalogue(plannedRepoIDs: staleInt4Plan, for: .int4),
+       "a Build ≤22 int4 plan does NOT cover the Build 23+ catalogue")
+expect(ModelBundles.planCoversCatalogue(plannedRepoIDs: int4RepoIDs, for: .int4),
+       "the full int4 catalogue set covers int4")
+expect(ModelBundles.planCoversCatalogue(
+        plannedRepoIDs: staleInt4Plan + ["andrepato/ACE-Step-1.5-turbo-dit-4bit"],
+        for: .int4),
+       "a refreshed plan (old set + the new repo) covers int4")
+expect(ModelBundles.planCoversCatalogue(plannedRepoIDs: int8RepoIDs, for: .int8),
+       "the full int8 catalogue set covers int8")
+expect(!ModelBundles.planCoversCatalogue(plannedRepoIDs: int8RepoIDs, for: .int4),
+       "the int8 plan does not cover int4 (different turbo + planner)")
+expect(!ModelBundles.planCoversCatalogue(plannedRepoIDs: [], for: .int4),
+       "an empty plan covers nothing")
 
 print(failures == 0 ? "TierMemoryTests: ALL PASS (\(checks) checks)" : "TierMemoryTests: \(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

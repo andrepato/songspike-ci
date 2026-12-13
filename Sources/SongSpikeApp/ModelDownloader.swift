@@ -317,6 +317,20 @@ struct DownloadSnapshot: Sendable, Equatable {
 /// source — hash-verified files are never re-downloaded over a
 /// source change, because the hash, not the source, decides.
 ///
+/// Build 26 adds degraded-source failover, after André's Build 25
+/// run sat on hf-mirror.com at a sustained 0.2 MB/s ("about 10.4 h
+/// left") for a download the mirror had won with a 2.3 MB/s burst
+/// probe: the Build 10 race ran only at run start, its probe
+/// measures the first 8 MiB rather than sustained throughput, and
+/// the stall watchdog sees only zero progress — a crawling source
+/// refreshed it forever. The watchdog now also keeps a byte-counter
+/// sample window for the live task; when the pure SourceFailover
+/// policy judges the sustained rate degraded, one fresh race runs,
+/// and a clearly faster other source takes over the whole run —
+/// pending tasks recreated, the live file restarted from the new
+/// source (its partial bytes are the priced-in cost), completed
+/// files untouched.
+///
 /// Concurrency: all mutable state is guarded by `lock`; delegate
 /// callbacks arrive on a serial queue; the UI handlers are @Sendable
 /// closures invoked outside the lock. Delegate callbacks are matched to
@@ -418,6 +432,23 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// in-daemon progress; adopted tasks from an earlier process
     /// keep the source they were created with (P0.5).
     private var tasksCreatedThisProcess: Set<String> = []
+    // Build 26 state: degraded-source failover (the pure policy
+    // is SourceFailover in DownloadSource.swift). Guarded by
+    // `lock`.
+    /// The live task's byte-counter samples on the watchdog's
+    /// 5 s cadence — the sustained-rate window.
+    private var rateSamples: [(at: Date, bytes: Int64)] = []
+    /// When the live task's file began (set in beginFile) — the
+    /// failover minimum-age gate's input.
+    private var currentTaskBeganAt: Date?
+    private var failoverAttemptsThisRun = 0
+    private var lastFailoverAttemptAt: Date?
+    private var failoverEvaluationInFlight = false
+    /// Set when the live task was cancelled for a source switch;
+    /// the error callback then restarts the file from the new
+    /// source instead of failing the run (the watchdog's stall
+    /// cancel has its own flag, `watchdogCancelPending`).
+    private var sourceSwitchCancelPending = false
     /// Build 10 (download detail): live-speed sampling for the
     /// snapshot — last (bytes, time) sample and the smoothed speed
     /// (bytes/second, -1 = warming up). Guarded by `lock`; updated
@@ -659,6 +690,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         running = true
         currentTier = tier
         lastProgressAt = Date()
+        // Build 26: a fresh run gets a fresh failover budget.
+        failoverAttemptsThisRun = 0
+        lastFailoverAttemptAt = nil
+        failoverEvaluationInFlight = false
+        rateSamples = []
+        currentTaskBeganAt = nil
         lock.unlock()
         // Build 10: mark the run active for download-death
         // detection — cleared on every orderly stop path.
@@ -813,6 +850,86 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         if active {
             Task { await self.resolveRunSource() }
         }
+    }
+
+    /// Build 26: a fresh source race after the watchdog judged
+    /// the live source degraded (the pure gates live in
+    /// SourceFailover). Foreground only, like the run-start race —
+    /// probes attempted inside a background wake fail or time out
+    /// and would poison the decision; the attempt is recorded
+    /// only when the race actually runs. On a switch the whole
+    /// run moves: the race result becomes the run source, the
+    /// pending tasks are recreated from it, and the LIVE task is
+    /// cancelled by producing resume data — that data is bound
+    /// to the old source, so `makeTask` discards it and the file
+    /// restarts from the new source (the honest cost the
+    /// switch-advantage gate already priced in). Completed,
+    /// hash-verified files are never touched.
+    private func performFailoverRace(sustainedRate: Double) async {
+        #if canImport(UIKit)
+        let appState = await UIApplication.shared.applicationState
+        if appState == .background {
+            lock.lock()
+            failoverEvaluationInFlight = false
+            lock.unlock()
+            return
+        }
+        #endif
+        lock.lock()
+        failoverAttemptsThisRun += 1
+        lastFailoverAttemptAt = Date()
+        lock.unlock()
+        defer {
+            lock.lock()
+            failoverEvaluationInFlight = false
+            lock.unlock()
+        }
+        guard isRunActive(), let sample = probeSample() else { return }
+        let result = await SourceRacer.race(sample: sample)
+        lock.lock()
+        let current = liveTaskSource ?? runSource ?? SourceRacer.activeSource()
+        let stillRunning = running
+        lock.unlock()
+        guard stillRunning,
+              SourceFailover.shouldSwitch(
+                raceWinner: result.source, current: current,
+                raceSpeed: result.bytesPerSecond,
+                sustainedRate: sustainedRate)
+        else { return }
+        storeRaceResult(result)
+        switchLiveTaskToCurrentSource()
+        recreatePendingTasksFromCurrentSource()
+        emitSnapshot()
+    }
+
+    /// Cancels the live task so the run restarts its file from
+    /// the (new) current source. Mirrors the watchdog's stall
+    /// cancel: never a plain cancel — resume data is produced and
+    /// stored the moment it arrives — and
+    /// `sourceSwitchCancelPending` tells the error callback to
+    /// restart the file instead of failing the run with the
+    /// cancellation error.
+    private func switchLiveTaskToCurrentSource() {
+        lock.lock()
+        guard running, let task = currentDownloadTask else {
+            lock.unlock()
+            return
+        }
+        sourceSwitchCancelPending = true
+        let tier = currentTier
+        let repoID = currentRepoID
+        let fileName = currentFileName
+        lock.unlock()
+        task.cancel(byProducingResumeData: { [weak self] data in
+            guard let self, let data, !data.isEmpty,
+                  let tier, let repoID, let fileName else { return }
+            self.lock.lock()
+            self.updateFileLocked(tier: tier, repoID: repoID, fileName: fileName) { state in
+                state.resumeData = data
+            }
+            self.persistLocked()
+            self.lock.unlock()
+        })
     }
 
     /// Opportunistic plan refresh + repair validation (Build 8),
@@ -1496,6 +1613,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         liveTaskSource = nil
         validationDrainSince = nil
         hasBegunFile = false
+        // Build 26: no failover state outlives the run.
+        sourceSwitchCancelPending = false
+        failoverEvaluationInFlight = false
+        rateSamples = []
+        currentTaskBeganAt = nil
         markTransferInactiveLocked()
         spaceBlock = (needed: neededBytes, available: availableBytes)
         lastFailureMessage = nil
@@ -1612,6 +1734,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lastWatchdogTickAt = Date()
         if tickGap > 20 {
             lastProgressAt = Date()
+            // Build 26: rate samples spanning a suspension say
+            // nothing about the source — start the window over.
+            rateSamples = []
             lock.unlock()
             return
         }
@@ -1631,6 +1756,48 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             } else if received > lastObservedTaskBytes {
                 lastObservedTaskBytes = received
                 lastProgressAt = Date()
+            }
+        }
+        // Build 26: feed the failover's sustained-rate window —
+        // the live task's own byte counter, one sample per tick,
+        // pruned to the window plus slack.
+        if let task = currentDownloadTask {
+            rateSamples.append((at: Date(), bytes: task.countOfBytesReceived))
+            let cutoff = Date().addingTimeInterval(
+                -(SourceFailover.windowSeconds + 30))
+            rateSamples.removeAll { $0.at < cutoff }
+        }
+        // Build 26: degraded-source failover. The stall logic
+        // below only sees ZERO progress; a source crawling at a
+        // fraction of its race-probe speed refreshes the idle
+        // clock forever (André's Build 25 run: hf-mirror won the
+        // probe at 2.3 MB/s, then sustained 0.2 MB/s — "about
+        // 10.4 h left" — with no mechanism to reconsider). When
+        // the pure policy judges the live source degraded, kick
+        // off ONE fresh race; the switch itself is decided in
+        // performFailoverRace from the fresh measurements.
+        if let tier = currentTier, let beganAt = currentTaskBeganAt,
+           currentDownloadTask != nil {
+            let now = Date()
+            let chosen = SourceRacer.reportedSource(
+                liveTaskSource: liveTaskSource, lastRace: lastRace,
+                runSource: runSource)
+            if SourceFailover.shouldEvaluate(
+                now: now,
+                taskAgeSeconds: now.timeIntervalSince(beganAt),
+                remainingBytes: remainingBytesLocked(tier: tier),
+                attemptsThisRun: failoverAttemptsThisRun,
+                lastAttemptAt: lastFailoverAttemptAt,
+                evaluationInFlight: failoverEvaluationInFlight),
+               let rate = SourceFailover.sustainedRate(
+                samples: rateSamples, now: now),
+               SourceFailover.isDegraded(
+                sustainedRate: rate,
+                chosenProbeSpeed: chosen.bytesPerSecond) {
+                failoverEvaluationInFlight = true
+                lock.unlock()
+                Task { await self.performFailoverRace(sustainedRate: rate) }
+                return
             }
         }
         let idle = Date().timeIntervalSince(lastProgressAt)
@@ -2109,6 +2276,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         currentFileName = file.name
         currentTaskIdentifier = task.taskIdentifier
         currentDownloadTask = task
+        // Build 26: the failover clock + rate window start with
+        // this file's task.
+        currentTaskBeganAt = Date()
+        rateSamples = []
         // Build 11 (P0.5): the live task's own source, from its
         // request URL — the snapshot reports THIS, not race state.
         liveTaskSource = DownloadSource.source(
@@ -2159,6 +2330,11 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         liveTaskSource = nil
         validationDrainSince = nil
         hasBegunFile = false
+        // Build 26: no failover state outlives the run.
+        sourceSwitchCancelPending = false
+        failoverEvaluationInFlight = false
+        rateSamples = []
+        currentTaskBeganAt = nil
         markTransferInactiveLocked()
         switch result {
         case .success:
@@ -2436,6 +2612,13 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         if watchdogCancel {
             watchdogCancelPending = false
         }
+        // Build 26: a failover source switch cancelled this task:
+        // the run restarts the file from the new source below,
+        // it does not stop.
+        let sourceSwitch = sourceSwitchCancelPending && isCurrent
+        if sourceSwitch {
+            sourceSwitchCancelPending = false
+        }
         // The resume-data userInfo key, by its documented string value
         // (the NSURLSessionDownloadTaskResumeData constant).
         let resumeData = (error as NSError)
@@ -2447,12 +2630,13 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             }
             if let resumeData {
                 state.resumeData = resumeData
-            } else if !watchdogCancel {
+            } else if !watchdogCancel && !sourceSwitch {
                 // No resume data from the system: any stored data is
                 // stale, so the next attempt restarts this file clean.
                 // Build 10 (synthesis fix 2): a watchdog cancel
                 // produces its resume data through the cancel
-                // completion instead — never delete it here.
+                // completion instead — never delete it here. A
+                // Build 26 source-switch cancel does the same.
                 state.resumeData = nil
             }
         }
@@ -2464,7 +2648,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         lock.unlock()
         emitSnapshot()
         if isCurrent {
-            if watchdogCancel {
+            if sourceSwitch {
+                // Build 26: restart the same file through the
+                // normal path. It is still the plan's next
+                // incomplete file; makeTask sees its stored
+                // resume data belongs to the old source, discards
+                // it, and creates the task from the new source.
+                advanceToNextFile(session: session)
+            } else if watchdogCancel {
                 finishRun(with: .failure(ModelDownloaderError.stalled(file: match.fileName)))
             } else if Self.isOutOfSpaceError(error) {
                 // A transfer that died because the disk filled is the

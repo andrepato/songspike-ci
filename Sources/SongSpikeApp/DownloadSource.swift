@@ -363,6 +363,130 @@ enum SourceRacer {
     }
 }
 
+/// Build 26: degraded-source failover decisions — the pure logic
+/// behind the bundle downloader's mid-run source re-evaluation.
+///
+/// Why this exists (André's Build 25 screenshot, 2026-12-13): a
+/// fresh install's first run raced the sources, hf-mirror.com won
+/// the probe at 2.3 MB/s — and then delivered the 2.6 GB turbo
+/// file at a sustained 0.2 MB/s, "about 10.4 h left". Nothing in
+/// Builds ≤25 could react: the race ran exactly once, at run
+/// start; its probe is a ranged download of the FIRST
+/// `probeRangeBytes` of a file — a burst sample that says nothing
+/// about sustained bulk throughput; and the only mid-run health
+/// check, the stall watchdog, fires on ZERO byte progress, which
+/// a crawling source never produces. The run was pinned to a
+/// one-off burst measurement for hours.
+///
+/// The policy here: while a file is in flight, the downloader
+/// keeps a window of byte-counter samples; when the SUSTAINED
+/// rate over that window is degraded — under an absolute floor,
+/// or under a quarter of the speed the current source was chosen
+/// at — it re-races (fresh probes, same `SourceRacer.race`), and
+/// switches the run to the other source only when the fresh probe
+/// beats the sustained rate by a wide margin. Gates (minimum task
+/// age, minimum remaining bytes, cooldown, per-run attempt cap)
+/// keep the mechanism from thrashing: switching costs the live
+/// file's partial bytes (resume data is source-bound by design),
+/// so it must be rare and clearly worth it. Completed,
+/// hash-verified files are never affected — a switch changes
+/// where FUTURE bytes come from, nothing already landed.
+enum SourceFailover {
+    /// How much history the sustained-rate window needs: samples
+    /// must span at least this long inside `windowSeconds`.
+    static let windowSeconds: TimeInterval = 120
+    static let minimumSpanSeconds: TimeInterval = 60
+    /// A file must have been in flight at least this long before
+    /// its source can be judged — startup transients (TLS, CDN
+    /// cache misses, task adoption) are not a verdict.
+    static let minimumTaskAgeSeconds: TimeInterval = 120
+    /// Below this sustained rate a multi-GB download is degraded
+    /// by any measure: 0.5 MB/s needs ~3.5 h for 6 GB.
+    static let absoluteFloorBytesPerSecond: Double = 500_000
+    /// Also degraded: sustained delivery under this fraction of
+    /// the speed the source was chosen at (its race probe).
+    static let probeFraction: Double = 0.25
+    /// The other source's FRESH probe must beat the sustained
+    /// rate by at least this factor before the run switches —
+    /// the switch discards the live file's partial progress, so
+    /// a marginal win is not worth it.
+    static let switchAdvantage: Double = 2.0
+    /// Not worth switching when this little remains: the current
+    /// file's restart cost would eat the gain.
+    static let minimumRemainingBytes: Int64 = 256 * 1024 * 1024
+    /// Minimum spacing between failover races in one run.
+    static let cooldownSeconds: TimeInterval = 300
+    /// Hard cap per run: after this many failover races the run
+    /// keeps whatever source it has — the network is what it is,
+    /// and repeated switching only burns partial files.
+    static let maxAttemptsPerRun = 3
+
+    /// The sustained transfer rate from (time, cumulative bytes)
+    /// samples: oldest-to-newest delta across the samples inside
+    /// the window ending at `now`. Nil when the samples inside
+    /// the window span less than `minimumSpanSeconds` — not
+    /// enough evidence to judge a source by.
+    static func sustainedRate(
+        samples: [(at: Date, bytes: Int64)], now: Date
+    ) -> Double? {
+        let windowStart = now.addingTimeInterval(-windowSeconds)
+        let inside = samples.filter { $0.at >= windowStart && $0.at <= now }
+        guard let first = inside.first, let last = inside.last,
+              last.at.timeIntervalSince(first.at) >= minimumSpanSeconds,
+              last.bytes > first.bytes else {
+            return nil
+        }
+        return Double(last.bytes - first.bytes) / last.at.timeIntervalSince(first.at)
+    }
+
+    /// Degraded = delivering under the absolute floor, or under
+    /// `probeFraction` of the speed this source was chosen at.
+    /// An unknown probe speed (-1) disables the relative half —
+    /// the absolute floor still applies.
+    static func isDegraded(sustainedRate: Double, chosenProbeSpeed: Double) -> Bool {
+        if sustainedRate < absoluteFloorBytesPerSecond { return true }
+        if chosenProbeSpeed > 0
+            && sustainedRate < probeFraction * chosenProbeSpeed { return true }
+        return false
+    }
+
+    /// Whether a failover race may start now. All gates must
+    /// hold: a live file old enough to judge, enough bytes left
+    /// to repay a switch, no race already in flight, the per-run
+    /// cap unspent, and the cooldown since the last race over.
+    static func shouldEvaluate(
+        now: Date,
+        taskAgeSeconds: TimeInterval,
+        remainingBytes: Int64,
+        attemptsThisRun: Int,
+        lastAttemptAt: Date?,
+        evaluationInFlight: Bool
+    ) -> Bool {
+        guard !evaluationInFlight else { return false }
+        guard taskAgeSeconds >= minimumTaskAgeSeconds else { return false }
+        guard remainingBytes >= minimumRemainingBytes else { return false }
+        guard attemptsThisRun < maxAttemptsPerRun else { return false }
+        if let lastAttemptAt,
+           now.timeIntervalSince(lastAttemptAt) < cooldownSeconds {
+            return false
+        }
+        return true
+    }
+
+    /// Switch only to a DIFFERENT source whose fresh probe is a
+    /// real measurement and beats the sustained rate by
+    /// `switchAdvantage` or more.
+    static func shouldSwitch(
+        raceWinner: DownloadSource,
+        current: DownloadSource,
+        raceSpeed: Double,
+        sustainedRate: Double
+    ) -> Bool {
+        guard raceWinner != current, raceSpeed > 0 else { return false }
+        return raceSpeed >= switchAdvantage * sustainedRate
+    }
+}
+
 /// Build 10: evidence when the previous process vanished during a
 /// download. André's Build 9 report was "app silently crashes while
 /// downloading" — no dialog, no error — and the Build 7 diagnostics

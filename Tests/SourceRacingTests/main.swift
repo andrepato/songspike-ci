@@ -135,6 +135,106 @@ check("probe speeds persist per source", speeds.hf == 4_000_000 && speeds.mirror
 check("probe speed keys differ per source",
       SourceRacer.probeSpeedKey(for: .huggingFace) != SourceRacer.probeSpeedKey(for: .hfMirror))
 
+// 12. Build 26: SourceFailover sustained rate — oldest-to-newest
+//     delta over the samples inside the window; nil without a
+//     long enough span or without byte movement.
+let t0 = Date(timeIntervalSince1970: 1_000_000)
+func samples(_ points: [(Double, Int64)]) -> [(at: Date, bytes: Int64)] {
+    points.map { (at: t0.addingTimeInterval($0.0), bytes: $0.1) }
+}
+check("sustained rate over full window",
+      SourceFailover.sustainedRate(
+        samples: samples([(0, 0), (60, 12_000_000), (120, 24_000_000)]),
+        now: t0.addingTimeInterval(120)) == 200_000)
+check("sustained rate ignores samples outside the window",
+      SourceFailover.sustainedRate(
+        samples: samples([(-600, 0), (60, 6_000_000), (120, 12_000_000)]),
+        now: t0.addingTimeInterval(120)) == 100_000)
+check("sustained rate nil on short span",
+      SourceFailover.sustainedRate(
+        samples: samples([(90, 0), (120, 3_000_000)]),
+        now: t0.addingTimeInterval(120)) == nil)
+check("sustained rate nil when bytes never move",
+      SourceFailover.sustainedRate(
+        samples: samples([(0, 5_000_000), (120, 5_000_000)]),
+        now: t0.addingTimeInterval(120)) == nil)
+check("sustained rate nil on empty samples",
+      SourceFailover.sustainedRate(samples: [], now: t0) == nil)
+
+// 13. Build 26: degradation — André's numbers first: a sustained
+//     0.2 MB/s against a 2.3 MB/s probe win is degraded on BOTH
+//     halves of the rule.
+check("0.2 MB/s vs 2.3 MB/s probe is degraded",
+      SourceFailover.isDegraded(sustainedRate: 200_000, chosenProbeSpeed: 2_300_000))
+check("under absolute floor alone is degraded",
+      SourceFailover.isDegraded(sustainedRate: 400_000, chosenProbeSpeed: -1))
+check("under a quarter of the probe is degraded",
+      SourceFailover.isDegraded(sustainedRate: 1_000_000, chosenProbeSpeed: 5_000_000))
+check("healthy fraction of probe is not degraded",
+      !SourceFailover.isDegraded(sustainedRate: 2_000_000, chosenProbeSpeed: 5_000_000))
+check("fast with unknown probe is not degraded",
+      !SourceFailover.isDegraded(sustainedRate: 3_000_000, chosenProbeSpeed: -1))
+check("exactly at floor and quarter-probe is not degraded",
+      !SourceFailover.isDegraded(sustainedRate: 500_000, chosenProbeSpeed: 2_000_000))
+
+// 14. Build 26: evaluation gates — every gate must hold.
+let evalNow = t0.addingTimeInterval(10_000)
+check("evaluation allowed when all gates hold",
+      SourceFailover.shouldEvaluate(
+        now: evalNow, taskAgeSeconds: 600, remainingBytes: 6_000_000_000,
+        attemptsThisRun: 0, lastAttemptAt: nil, evaluationInFlight: false))
+check("evaluation blocked while one is in flight",
+      !SourceFailover.shouldEvaluate(
+        now: evalNow, taskAgeSeconds: 600, remainingBytes: 6_000_000_000,
+        attemptsThisRun: 0, lastAttemptAt: nil, evaluationInFlight: true))
+check("evaluation blocked for a young task",
+      !SourceFailover.shouldEvaluate(
+        now: evalNow, taskAgeSeconds: 60, remainingBytes: 6_000_000_000,
+        attemptsThisRun: 0, lastAttemptAt: nil, evaluationInFlight: false))
+check("evaluation blocked when little remains",
+      !SourceFailover.shouldEvaluate(
+        now: evalNow, taskAgeSeconds: 600, remainingBytes: 100_000_000,
+        attemptsThisRun: 0, lastAttemptAt: nil, evaluationInFlight: false))
+check("evaluation blocked at the attempt cap",
+      !SourceFailover.shouldEvaluate(
+        now: evalNow, taskAgeSeconds: 600, remainingBytes: 6_000_000_000,
+        attemptsThisRun: SourceFailover.maxAttemptsPerRun,
+        lastAttemptAt: nil, evaluationInFlight: false))
+check("evaluation blocked inside the cooldown",
+      !SourceFailover.shouldEvaluate(
+        now: evalNow, taskAgeSeconds: 600, remainingBytes: 6_000_000_000,
+        attemptsThisRun: 1, lastAttemptAt: evalNow.addingTimeInterval(-60),
+        evaluationInFlight: false))
+check("evaluation allowed after the cooldown",
+      SourceFailover.shouldEvaluate(
+        now: evalNow, taskAgeSeconds: 600, remainingBytes: 6_000_000_000,
+        attemptsThisRun: 1,
+        lastAttemptAt: evalNow.addingTimeInterval(-SourceFailover.cooldownSeconds - 1),
+        evaluationInFlight: false))
+
+// 15. Build 26: the switch decision — a different source, a real
+//     measurement, and a wide margin over the sustained rate.
+check("switch on a 2x+ faster other source",
+      SourceFailover.shouldSwitch(
+        raceWinner: .huggingFace, current: .hfMirror,
+        raceSpeed: 2_500_000, sustainedRate: 200_000))
+check("no switch to the same source",
+      !SourceFailover.shouldSwitch(
+        raceWinner: .hfMirror, current: .hfMirror,
+        raceSpeed: 9_000_000, sustainedRate: 200_000))
+check("no switch on a marginal win",
+      !SourceFailover.shouldSwitch(
+        raceWinner: .huggingFace, current: .hfMirror,
+        raceSpeed: 300_000, sustainedRate: 200_000))
+check("no switch on an unmeasured race",
+      !SourceFailover.shouldSwitch(
+        raceWinner: .huggingFace, current: .hfMirror,
+        raceSpeed: -1, sustainedRate: 200_000))
+check("switch at exactly the advantage factor",
+      SourceFailover.shouldSwitch(
+        raceWinner: .huggingFace, current: .hfMirror,
+        raceSpeed: 400_000, sustainedRate: 200_000))
+
 if failures > 0 {
     print("\(failures) FAILURE(S)")
     exit(1)

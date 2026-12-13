@@ -3504,3 +3504,129 @@ downloads the new 2.6 GB turbo — on Build 24 the app now says
 so up front instead of dying mid-run) → Create → full 60 s run
 on the iPhone 13; finishing = fit verdict, sound = his
 ear-gate.
+
+---
+
+## Build 25 — storage optimisation: catalogue-relative orphan cleanup (2026-12-13), SHIPPED VALID
+
+WHY. André, after the Build 24 test session: "Can you optimize
+now the Space taken by the app — It should take less space no?"
+He was right. Build 23 switched the phone (int4) tier's turbo
+from `mlx-community/ACE-Step-1.5-turbo-bf16` to
+`andrepato/ACE-Step-1.5-turbo-dit-4bit` — but nothing ever
+deleted the old bundle, so his iPhone carried BOTH. The same
+pattern left retired Gemma folders behind: Build 20 removed
+the 270M from the catalogue with "its files are left on disk
+untouched; nothing deletes them", and Build 9's 4B writing
+model folder survived its Build 10 replacement the same way.
+The 4-bit switch was supposed to make the app smaller; stale
+bundles ate the win.
+
+AUDIT (every folder the app can have written under Models/
+across Builds ≤24; sizes = the pinned repos' live HF blob
+totals at their pinned revisions, resp. the pinned Gemma file
+lists):
+
+| Folder | Bytes | int4 catalogue | int8 catalogue | Verdict |
+|---|---|---|---|---|
+| ACE-Step-1.5-turbo-bf16 | 4,791,675,324 | no (≤22 only) | YES | orphaned on phone |
+| ACE-Step-1.5-turbo-dit-4bit | 2,621,182,279 | YES | no | orphaned on iPad |
+| ACE-Step-1.5-planner-1.7B-4bit | 1,729,618,522 | YES | no | orphaned on iPad |
+| ACE-Step-1.5-planner-1.7B-8bit | 2,434,261,661 | no | YES | orphaned on phone |
+| ACE-Step-1.5-text-encoder-bf16 | 1,207,480,124 | YES | YES | keep everywhere |
+| ACE-Step-1.5-vae-fp32 | 674,681,827 | YES | YES | keep everywhere |
+| gemma-3-1b-it-4bit | 771,860,282 | current (all) | current (all) | keep everywhere |
+| gemma-3-270m-it-4bit | 190,206,971 | no (Builds 17–19) | no | orphaned everywhere |
+| gemma-3-text-4b-it-4bit | 2,600,188,431 | no (Build 9 only) | no | orphaned everywhere |
+
+THE FIX. New Foundation-only ModelCleanup.swift:
+- Selection is pure and narrow: known set = every folder name
+  the app has ever used (both tiers' catalogues + current and
+  historical Gemma); keep set = THIS device's tier catalogue +
+  the current Gemma folder; orphans = known − kept −
+  protected. Unknown/unrelated folders are never selected;
+  loose files at the Models root (downloader state) are never
+  touched — only directories are candidates.
+- Protection = folders a LIVE download run may be writing
+  into (new ModelDownloader.activeRunFolderNames, locked).
+  A persisted plan alone does NOT protect: its stale entries
+  are the cleanup's targets (Build 24's lesson, applied to
+  deletion).
+- Passes run at launch (after the restore pass) and after
+  any download completes (bundle downloader onFinished +
+  Gemma snapshot .complete), off the main thread
+  (GenerationViewModel.runModelCleanup).
+- Every removal persists a CleanupRecord
+  (Documents/cleanup-diagnostics.jsonl + last-cleanup.json,
+  the FailureDiagnostics pattern) and joins the Diagnostics
+  share catalogue; an empty pass writes nothing.
+- Models gains a Storage section: per-bundle on-disk sizes
+  for this device's set, the honest total of everything under
+  Models/, and the "Cleaned up X of old models (…)" line when
+  a cleanup has run. Sizes re-measure on tab appearance and
+  after every pass.
+
+EXPECTED RECLAIM, André's iPhone 13: the bf16 turbo
+(4,791,675,324 B) + the 270M folder (190,206,971 B) =
+4,981,882,295 B ≈ 4.98 GB guaranteed; up to ≈7.42 GB if the
+int8 planner (2,434,261,661 B) is also on that phone from a
+pre-Build 17 install. After cleanup the phone's Models total
+should read ≈7.00 GB (2,621,182,279 + 1,729,618,522 +
+1,207,480,124 + 674,681,827 + 771,860,282).
+
+TESTS (host, local Swift 6.2): NEW StorageCleanupTests
+29/29 — known set exact; int4 selection removes the bf16
+turbo + 8bit planner + both retired Gemmas and keeps the
+whole int4 catalogue; int8 selection is the mirror image;
+unknown folders never selected; a protected (active-plan)
+folder survives while unprotected orphans are still
+selected; disk pass removes exactly the orphans, keeps loose
+root files, second pass is a no-op; record round-trips via
+CleanupDiagnostics; storage summary measures real bytes and
+its total counts everything. All existing suites green:
+TierMemory 31/31, SongParser ALL PASS, SourceRacing ALL
+PASS, FailureDiagnostics ALL PASS, InterruptionDiagnostics
+ALL PASS, DiagnosticsShare ALL PASS, TrustLogic ALL PASS,
+GemmaCatalogue ALL PASS. 29/29 app Swift files parse clean.
+
+RELEASE RECORD. Code pushed BEFORE building: songspike
+c564c2a, ci mirror 9a8ef7d (Sources/Tests trees verified
+identical). CI run 49147367928 on songspike-ci main —
+SUCCESS (21m). Artifact verified: arm64 Mach-O; bundle
+com.andrepato.songspike; Cmlx default.metallib exactly
+2,388,216 B; binary contains the 4-bit repo ID, both
+historical Gemma folder names and "cleanup-diagnostics.jsonl"
+(the known set MUST name them — that is the deletion list);
+dSYM UUID 86020F8F-FF01-38ED-AA59-25800B475867 == app
+LC_UUID (read locally from both Mach-O files).
+prepare_spike.py 25 (Payload-only by construction — the
+Build 23 script fix, committed in c564c2a along with the
+poll-visibility fix; upload_spike BUILD=25); signed ONCE
+with the printed zsign command WITHOUT -e; seal verified
+slot-by-slot (verify_seal.py: all special slots, 12,426 code
+pages, CodeResources — SEAL VALID) and re-verified from the
+IPA's own extraction (SongSpike-25-payload.ipa, 12,382,047 B,
+zero Symbols entries). Upload via upload_spike.py:
+buildUpload 1e664773-682c-4691-abd6-c2196992b275, asset
+COMPLETE with zero errors and zero warnings; the (fixed)
+poll printed "no build record yet" for ~90 s, then VALID —
+no rejection occurred and none was masked. Live ASC API:
+processingState VALID, version 25, expired false,
+usesNonExemptEncryption false (finalize PATCH 409 = already
+set, the known pattern). Internal Testers assigned (204) and
+the build is in the group's builds list (verified via API);
+André's tester state INSTALLED (verified via API).
+internalBuildState null right after assignment — the known
+ASC propagation lag. dSYM preserved: CI artifact +
+spike-app-build/artifact25/ + spike-app-build/SongSpike.app
+.dSYM + stage25/Symbols/ (Symbols upload NOT attempted —
+90171; Transporter remains a separate, un-ordered step). No
+money spent.
+
+ANDRÉ'S TEST: TestFlight → Build 25 → open the app once (the
+launch pass runs the cleanup) → Models → Storage: the total
+should read ≈7.0 GB and the "Cleaned up ≈5 GB of old models"
+line names the removed folders. If a run is wanted after
+that, the Build 24 test still stands: Create → full 60 s run
+on the iPhone 13; finishing = fit verdict, sound = his
+ear-gate.

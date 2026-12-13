@@ -3343,3 +3343,44 @@ completes: TestFlight → Build 23 → Models → the phone tier
 downloads the new 2.6 GB turbo bundle → Create → full 60 s run
 on the iPhone 13. The song finishing is the fit verdict; how
 the 4-bit DiT sounds is his ear-gate, unjudged by anyone else.
+
+SHIP COMPLETED (2026-12-13, later session). André uploaded the
+bundle to andrepato/ACE-Step-1.5-turbo-dit-4bit (HEAD commit
+93d7a28d274f8638435a94bceeec8470dd88839b). Live blobs verified
+against the staged bundle at that revision before pinning:
+model.safetensors 2,617,333,955 B sha256 f482564d…a4081fa,
+silence_latent.safetensors 3,840,120 B sha256 fd85271a…09000,
+config.json 2,240 B, README/LICENSE/NOTICE sizes exact.
+ModelBundles.revision(for:) now pins that commit for the 4-bit
+repo (songspike 7829e6f, mirror 4366f2a; trees diff-verified
+identical in Sources + Tests). TierMemoryTests extended to 14
+checks (two source-level pin assertions against the real
+ModelDownloader.swift, which cannot compile on the Linux host)
+— 14/14; all host suites ALL PASS (SongParser, SourceRacing,
+FailureDiagnostics, InterruptionDiagnostics, DiagnosticsShare,
+TrustLogic, GemmaCatalogue). CI run 49096389171 SUCCESS
+(20m51s). Artifact verified: arm64, metallib exactly 2,388,216
+B, ACEStepPipeline symbols present, repo ID and pin SHA present
+in the binary, zero gemma-3-270m strings, unsigned. dSYM UUID
+B75DF8CC-B6A6-3206-85D5-999603DA5F77 == app LC_UUID. Staged
+prepare_spike.py 23, signed ONCE with zsign, no -e, seal
+verified slot-by-slot (12,404 pages, Info.plist + CodeResources
+special slots, 0 mismatches) and re-verified from the IPA's own
+extraction; signed entitlements carry increased-memory-limit.
+FIRST UPLOAD REJECTED (buildUpload d14e32db): the IPA was zipped
+as Payload + Symbols per prepare_spike.py's printed command and
+Apple refused it (90171 dSYM binary not permitted + 90035) —
+the shipped pattern (Builds 21/22 "-payload" IPAs) is Payload
+only; Symbols/ stays staged on disk for preservation, never in
+the upload. Re-zipped Payload-only (SongSpike-23-payload.ipa,
+12,357,990 B, seal re-verified from extraction; no re-signing)
+and re-uploaded: buildUpload 619182ef-e6a2-40fe-b46e-908f0d2ac9a4,
+asset COMPLETE, processingState VALID, expired false,
+usesNonExemptEncryption false (finalize PATCH 409 confirming).
+Assigned to Internal Testers (6568ade1…, POST 204, build in the
+group's builds list); André's tester state INSTALLED.
+internalBuildState read null right after assignment — the known
+ASC propagation lag. upload_spike.py BUILD=23. No money spent.
+ANDRÉ'S TEST: TestFlight → Build 23 → Models (phone tier
+downloads the new 2.6 GB turbo) → Create → full 60 s run on the
+iPhone 13; finishing = fit verdict, sound = his ear-gate.

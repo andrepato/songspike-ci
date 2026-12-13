@@ -3384,3 +3384,123 @@ ASC propagation lag. upload_spike.py BUILD=23. No money spent.
 ANDRÉ'S TEST: TestFlight → Build 23 → Models (phone tier
 downloads the new 2.6 GB turbo) → Create → full 60 s run on the
 iPhone 13; finishing = fit verdict, sound = his ear-gate.
+
+## Build 24 — catalogue-relative completeness: a stale persisted plan can no longer read as ready (2026-12-13), SHIPPED VALID
+
+THE FAILURE (Build 23, André's first run, iPhone 13): the run
+died mid-run — "missing file:
+Models/ACE-Step-1.5-turbo-dit-4bit/model.safetensors"
+(ACEStepError code 0, stage performing / sub-step "Writing
+song…", peak 970 MB — it died at the first engine load, after
+Gemma had written fine). The 4-bit DiT bundle had never been
+downloaded on that phone.
+
+ROOT CAUSE (proven from the code, hypotheses 1 and 3
+disproven): the folder names agree (downloader writes
+Models/<repo last component>; the engine opens
+bundlesDirectory/<tier.turboFolderName> — the same string), and
+the uploaded repo's layout is correct (verified live in the
+Build 23 ship). The gate existed but its input lied:
+`ModelBundles.isTierReady` (the .complete-marker disk check)
+correctly returned false for the int4 tier, but
+`GenerationViewModel.modelsReady` is overwritten by the
+downloader snapshot handler, and
+`ModelDownloader.snapshotLocked()` derived .complete by
+counting files over the PERSISTED PLAN's repo set only. André's
+plan dated from Build ≤22, when the int4 turbo was
+mlx-community/ACE-Step-1.5-turbo-bf16 — all four old repos
+complete — so the snapshot reported .complete, modelsReady
+flipped true, both Create guards (`createSong`'s chain and
+`generate()`) passed, and the chain ran into the missing
+bundle. Nothing rebuilds the plan outside a download run
+(`restore()` early-returns, `repairScan` validates persisted
+files only), and the catalogue-coverage check that does exist —
+`planIsCompleteLocked` — was consulted only by the download
+finish guard, never by the snapshot status or the Create gate.
+That asymmetry was the defect.
+
+THE FIX (four parts, exactly as diagnosed):
+1. ModelDownloader.swift `snapshotLocked()`: completeness is
+   now catalogue-relative — status .complete only when
+   `planIsCompleteLocked(tier)` also holds; an uncovered plan
+   degrades to .paused and hasResumableState becomes true.
+   modelsReady can therefore never again read true for a tier
+   whose catalogue outgrew its plan.
+2. GenerationViewModel.swift: `refreshModelsReady()` (the
+   disk-truth recheck) runs immediately before the
+   `guard modelsReady` in both `generate()` and the create
+   chain (`advanceCreateChain`, createSong's branching) — even
+   a stale published flag can't start a run. The existing
+   not-ready branch then does the right thing by design: parks
+   the intent and starts the music-model download
+   ("Downloading the music models first — your song starts
+   automatically when they're ready.").
+3. MusicEngine.swift: `PlannerTier.turboFolderName` /
+   `plannerFolderName` are now DERIVED from the
+   turboRepoID/plannerRepoID last path components — the
+   downloader's exact rule (BundleRepo.folderName) — so engine
+   path == downloader path by construction. Values unchanged
+   from the Build ≤23 literals.
+4. Extraction (Build 20 GemmaBundle precedent): BundleRepo +
+   ModelBundles moved verbatim from ModelDownloader.swift into
+   new Foundation-only ModelBundles.swift, so the catalogue
+   compiles on the host; `planIsCompleteLocked` now delegates
+   to the new pure `ModelBundles.planCoversCatalogue(
+   plannedRepoIDs:for:)` (host-pinnable).
+
+TESTS (host, local Swift 6.2): TierMemoryTests extended
+14 → 31 checks — the two source-level pin assertions now read
+ModelBundles.swift, plus a compiled-catalogue pin check, path
+agreement for BOTH tiers (catalogue folder rule == engine
+folder name; repoDirectory path == the engine's resolved path,
+for turbo and planner), and coverage: the int4 catalogue
+includes andrepato/ACE-Step-1.5-turbo-dit-4bit; a Build ≤22
+int4 plan (bf16 turbo set) does NOT cover; the full int4 set
+covers; a refreshed plan (old set + new repo) covers; the int8
+catalogue is byte-for-byte the measured iPad set and covers
+int8 but not int4; an empty plan covers nothing. All existing
+suites green: SongParser ALL PASS, SourceRacing ALL PASS,
+FailureDiagnostics ALL PASS, InterruptionDiagnostics ALL
+PASS, DiagnosticsShare ALL PASS, TrustLogic ALL PASS,
+GemmaCatalogue ALL PASS. 28/28 app Swift files parse clean.
+
+RELEASE RECORD. Code pushed BEFORE building: songspike
+7f6b666, ci mirror 2ca3b1e (Sources/Tests trees verified
+identical). CI run 49107299763 on songspike-ci main — SUCCESS
+(19m01s). Artifact verified: arm64 Mach-O; bundle
+com.andrepato.songspike; Cmlx default.metallib exactly
+2,388,216 B; binary contains the 4-bit repo ID and the
+93d7a28d… pin, ZERO occurrences of "gemma-3-270m". CI log
+"dSYM OK: uuid A532E0F1-8B5F-30C8-B38F-7C62872CDCF9, 1023
+compile units, 241M" — app LC_UUID == dSYM UUID ==
+A532E0F1-… (read locally from both Mach-O files).
+prepare_spike.py 24; signed ONCE with the printed zsign
+command WITHOUT -e; seal verified slot-by-slot (verify_seal
+.py: all special slots, 12,404 code pages, CodeResources —
+SEAL VALID), and re-verified from the Payload-only IPA's own
+extraction (SongSpike-24-payload.ipa, 12,358,157 B, zero
+Symbols entries — the Build 23 lesson applied from the start:
+Symbols/ stays staged on disk, never in the upload). Signed
+entitlements carry increased-memory-limit (profile "SongSpike
+App Store", expires 2027-10-10). Upload via upload_spike.py
+(BUILD="24"): buildUpload 389595f5-6c4a-4d94-96ca-c6a3539c2525,
+assetDeliveryState COMPLETE, zero errors (one warning: 90725,
+the iOS 27 SDK advisory for April 2027 — informational only).
+Live ASC API: processingState VALID, version 24, expired
+false, usesNonExemptEncryption false (finalize's PATCH 409 =
+the value was already set, as on prior builds). Internal
+Testers assigned (204) and the build is in the group's builds
+list (verified via API); André's tester state INSTALLED
+(verified via API). internalBuildState read null right after
+assignment — the known ASC propagation lag. dSYM preserved:
+CI artifact + spike-app-build/artifact24/ +
+spike-app-build/SongSpike.app.dSYM + stage24/Symbols/
+(Symbols upload NOT attempted — the API route rejects it with
+90171; Transporter remains a separate, un-ordered step). No
+money spent.
+
+ANDRÉ'S TEST: TestFlight → Build 24 → Models (the phone tier
+downloads the new 2.6 GB turbo — on Build 24 the app now says
+so up front instead of dying mid-run) → Create → full 60 s run
+on the iPhone 13; finishing = fit verdict, sound = his
+ear-gate.

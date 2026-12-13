@@ -3756,3 +3756,148 @@ byte 0 on the new source (its ~27 MB is the cost), every
 completed file is kept. If the mirror is genuinely the
 faster source that day, the run stays on it — the race
 decides by measurement, not by preference.
+
+## Build 27 — the load-planner death: peak-hold snapshot, Gemma-side cache cap, prefill beat (2026-12-13), SHIPPED VALID
+
+WHY. André's Build 26 run #1 on the iPhone 13 (fresh install,
+60 s, cold) was jetsam-killed 36 s in at a NEW stage:
+"Last stage load-planner, footprint 1834 MB, limit ≈ 2462 MB,
+app state active" — 628 MB of apparent headroom at the last
+sample. Death history on this phone: plan (Build 20,
+2,384 MB), load-dit (Build 22, 1,669 MB sampled / 2,278 MB
+run peak), now load-planner.
+
+DIAGNOSIS (code-proven; full reasoning in the Build 27 commit):
+- The planner's weight load ALREADY rides Build 23's shared
+  smoothing: Qwen3LM.load, ACEStepModel.load, the text
+  encoder (Qwen3LM) and the VAE all go through the one
+  WeightIO.load (chunked eval in 64-tensor groups, CPU stream;
+  apply's duplicate eval dropped in Build 23). There is no
+  separate planner eval-all path to fix. Casts materialise
+  nothing on the phone tier: packed uint32 untouched,
+  scales/biases and the tied embedding already bf16 = the
+  requested dtype. The pre-quantised bundle also skips
+  loadPlanner's quantise-at-load eval-all branch.
+- The "load-planner" label (ACEStepPipeline.swift:506) covers
+  more than the load: loadPlanner() + tokenizer/constraint
+  construction + planner.plan()'s PHASE-1 PREFILL — the first
+  "plan" beat fires only after the first sampled token. So
+  the label covers the first GPU touch of all 1.73 GB of
+  planner weights + first Qwen3 Metal kernel use + KV
+  allocation, exactly as "load-dit" covered the conditions
+  burst (LOAD-DIT-AUDIT-2026-12-13 §1).
+- Residency at load-planner: Gemma is provably OUT (container
+  scoped in withLoadedModel; ACEStepMemory.clearCache() on
+  success AND error exits, GemmaSongwriter.swift:433/439;
+  the WrittenSong is strings). Baseline ~150–200 MB; MLX
+  cache ≤128 MiB (engine sets the tier cap before pipeline
+  creation); tokenizer + MetadataConstraint a few MB. The
+  1,834 MB sample ≈ baseline + ~1.5 GB of the bundle paged
+  + cache — the bundle nearly fully touched at the last
+  write, prefill not yet (or just) started.
+- THE GEMMA-SIDE GAP (real, bounded): the only
+  setCacheLimit call sat in the engine adapter (after
+  writing). On a cold launch the writing phase ran under
+  mlx-swift's default cache limit — the memory-limit
+  default, 1.5× the Metal recommended working set (mlx-swift
+  GPU+Metal docs), multiple GB on this device class. The
+  unload clearCache emptied the pool before the engine
+  phase, so it never carried into load-planner; but the
+  writing stage's own peak ran under the same dead-buffer
+  defect Build 22 fixed for the engine.
+- DOES THE SPIKE THEORY FIT? Quantitatively yes: 628 MB of
+  headroom against a prefill that adds KV (~0.11 MB/token →
+  ~110–170 MB for a 1–1.5k-token CoT prompt), per-layer
+  activations for a single ≤2048-token chunk, first-touch
+  materialisation of mmap-backed weights (the load-dit
+  mechanism) and Metal pipeline/JIT allocations — a >628 MB
+  instantaneous excursion is plausible. Honestly NOT proven:
+  the 1 Hz record cannot see it (that blindness is what this
+  build fixes), and code cannot exclude the alternative —
+  system pressure lowering the effective jetsam threshold
+  below the app's footprint+available estimate on a phone
+  that had just absorbed a 6.23 GB fresh-install download.
+  The ≈2,462 MB figure is the app's own estimate, not a
+  guarantee the OS made.
+
+THE FIX.
+- Peak-hold snapshot (RunInProgress.swift): the snapshot
+  gains peakFootprintMB (optional — Build ≤26 leftovers
+  still decode); every recorder write now merges the view
+  model's 250 ms in-memory stage peaks, so the persisted
+  record holds the highest sample ever taken, not the
+  write-tick values; during load stages (label "load-"* or
+  "prefill") the snapshot write throttle drops from 1 Hz to
+  every 250 ms tick; the killed row's peak prefers the
+  peak-hold. The thermal read moved behind a Darwin
+  conditional (device behaviour identical) so the file
+  host-compiles.
+- Gemma-side cache discipline (GemmaSongwriter.swift):
+  writeSong takes mlxCacheLimitBytes (the view model passes
+  tier.mlxCacheLimitBytes) and generate() applies
+  ACEStepMemory.setCacheLimit at phase start — same value,
+  both phases, from chain start.
+- Prefill beat (vendored Planner.swift): plan() emits
+  progress("prefill", 0, 1) before each phase's generate —
+  the next record separates "loading weights" from "first
+  forward" (and phase 2's beat covers its dual CFG prefill).
+- NOT changed: WeightIO (already universal), the at-load
+  quantise eval-alls in loadPlanner/loadModel (not taken on
+  either shipping tier — both planner bundles are
+  pre-quantised, the phone DiT is pre-quantised, the iPad
+  DiT is bf16 with ditBits nil).
+
+TESTS (host, local Swift 6.2): NEW SnapshotPeakTests 17/17
+(recorder end-to-end against a temp dir: the 250 ms spike
+merges into the persisted stage peak + peak-hold, the hold
+never retreats, a legacy Build 26 JSON without the field
+decodes with nil peak, finish() deletes the file). All
+existing suites green: SourceRacing, StorageCleanup 29/29,
+TierMemory 31/31, SongParser, FailureDiagnostics,
+InterruptionDiagnostics, DiagnosticsShare, TrustLogic,
+GemmaCatalogue ALL PASS. 29/29 app sources parse clean.
+
+RELEASE RECORD. Code pushed BEFORE building: songspike
+e66df20, ci mirror 67d3ca6 (Sources/Tests/vendor trees
+verified identical). CI run 49162737387 — SUCCESS (macOS
+queue wait, then a clean build). Artifact verified: arm64
+Mach-O; bundle com.andrepato.songspike; Cmlx
+default.metallib exactly 2,388,216 B; binary carries the
+4-bit repo ID, the "prefill" beat and peakFootprintMB;
+dSYM UUID AF824AFB-DAD4-3F51-9F96-AD59AC08230B == app
+LC_UUID (read locally from both Mach-O files).
+prepare_spike.py 27; signed ONCE with the printed zsign
+command WITHOUT -e; signed entitlements carry
+com.apple.developer.kernel.increased-memory-limit; seal
+verified slot-by-slot (CodeResources 22 hash checks,
+special slots 1/2/3/5, all 12,432 code pages — SEAL VALID)
+and re-verified from the IPA's own extraction
+(SongSpike-27.ipa, 12,390,726 B, zero Symbols entries).
+Upload via upload_spike.py (BUILD=27): buildUpload
+ac2cdf91-da23-4f52-af3b-fce41d09fd21, asset COMPLETE with
+zero errors/warnings; the poll printed "no build record
+yet" for ~309 s, then VALID — no rejection occurred and
+none was masked. Live ASC API: processingState VALID,
+version 27, expired false, usesNonExemptEncryption false
+(finalize PATCH 409 = already set, the known pattern).
+Internal Testers assigned (204) and the build is in the
+group's builds list (verified via API); André's tester
+state INSTALLED (verified via API). internalBuildState
+null right after assignment — the known ASC propagation
+lag. dSYM preserved: CI artifact + spike-app-build/
+artifact27/ + spike-app-build/SongSpike.app.dSYM +
+signing/stage27/Symbols/ (Symbols upload NOT attempted —
+90171; Transporter remains a separate, un-ordered step).
+No money spent.
+
+ANDRÉ'S TEST: update to Build 27 in TestFlight (do NOT
+delete/reinstall — the models are already downloaded) and
+run ONE full 60 s song on the iPhone 13, untouched. If it
+completes, load-planner and load-dit both stand cleared by
+the 4-bit DiT + cache discipline. If it dies again, the
+leftover snapshot now carries the peak-hold: the killed
+row's peak will show the highest 250 ms sample the run ever
+reached and the per-stage peaks will name the stage that
+held it — and the stage label will separate load-planner
+(weights) from prefill (first forward). Paste the row;
+the spike, if there is one, is measured this time.

@@ -869,30 +869,18 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         #if canImport(UIKit)
         let appState = await UIApplication.shared.applicationState
         if appState == .background {
-            lock.lock()
-            failoverEvaluationInFlight = false
-            lock.unlock()
+            setFailoverEvaluationInFlight(false)
             return
         }
         #endif
-        lock.lock()
-        failoverAttemptsThisRun += 1
-        lastFailoverAttemptAt = Date()
-        lock.unlock()
-        defer {
-            lock.lock()
-            failoverEvaluationInFlight = false
-            lock.unlock()
-        }
+        recordFailoverAttempt()
+        defer { setFailoverEvaluationInFlight(false) }
         guard isRunActive(), let sample = probeSample() else { return }
         let result = await SourceRacer.race(sample: sample)
-        lock.lock()
-        let current = liveTaskSource ?? runSource ?? SourceRacer.activeSource()
-        let stillRunning = running
-        lock.unlock()
-        guard stillRunning,
+        let state = failoverStateSnapshot()
+        guard state.stillRunning,
               SourceFailover.shouldSwitch(
-                raceWinner: result.source, current: current,
+                raceWinner: result.source, current: state.currentSource,
                 raceSpeed: result.bytesPerSecond,
                 sustainedRate: sustainedRate)
         else { return }
@@ -900,6 +888,33 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         switchLiveTaskToCurrentSource()
         recreatePendingTasksFromCurrentSource()
         emitSnapshot()
+    }
+
+    /// Synchronous locked helpers for the async failover path —
+    /// NSLock is unavailable in async contexts (the Build 7
+    /// lesson, relearned by Build 26's first CI compile).
+    private func setFailoverEvaluationInFlight(_ value: Bool) {
+        lock.lock()
+        failoverEvaluationInFlight = value
+        lock.unlock()
+    }
+
+    /// Records a failover race that is actually running (the
+    /// attempt budget + cooldown are spent here, never on a
+    /// background-skipped evaluation).
+    private func recordFailoverAttempt() {
+        lock.lock()
+        failoverAttemptsThisRun += 1
+        lastFailoverAttemptAt = Date()
+        lock.unlock()
+    }
+
+    /// The switch decision's inputs, read under the lock: is the
+    /// run still alive, and which source is it effectively on.
+    private func failoverStateSnapshot() -> (stillRunning: Bool, currentSource: DownloadSource) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (running, liveTaskSource ?? runSource ?? SourceRacer.activeSource())
     }
 
     /// Cancels the live task so the run restarts its file from

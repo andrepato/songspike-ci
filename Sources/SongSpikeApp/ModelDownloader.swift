@@ -593,6 +593,25 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         return running
     }
 
+    /// Build 25: the folder names a LIVE run may be writing
+    /// into right now — the orphan cleanup's protection set
+    /// (ModelCleanup). Empty when no run is active: a persisted
+    /// plan alone does NOT protect, because a stale plan's
+    /// completed folders are exactly what the cleanup exists to
+    /// reclaim (the Build ≤22 turbo on a phone whose catalogue
+    /// moved to the 4-bit DiT in Build 23).
+    func activeRunFolderNames() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        guard running,
+              let activeRaw = persisted.activeTier,
+              let tierState = persisted.tiers[activeRaw]
+        else { return [] }
+        return Set(tierState.repos.map(\.repoID).map {
+            $0.split(separator: "/").last.map(String.init) ?? $0
+        })
+    }
+
     /// Launch-time restore: re-attaches to the background session and,
     /// if the persisted state shows an incomplete download for the
     /// active tier, resumes it without the user re-tapping Download —

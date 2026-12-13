@@ -72,6 +72,14 @@ final class GenerationViewModel: ObservableObject {
     // Build 9: Gemma one-button creation state.
     @Published private(set) var gemmaSnapshot = GemmaDownloadSnapshot.empty
     @Published private(set) var gemmaReady = GemmaBundle.isDownloaded
+    /// Build 25: the most recent orphan cleanup (persisted by
+    /// ModelCleanup, read back here and refreshed whenever a
+    /// pass removes something) — Models shows what was
+    /// reclaimed; nothing is ever deleted silently.
+    @Published private(set) var lastCleanup: CleanupRecord?
+    /// Build 25: per-bundle on-disk sizes + the Models total,
+    /// measured off the main thread (see refreshModelStorage).
+    @Published private(set) var modelStorage: ModelStorageSummary?
     /// Title of the last Gemma-written song (shown with the result).
     @Published private(set) var lastSongTitle: String?
     /// True while a Create-a-song chain (writing or performing) runs.
@@ -501,6 +509,8 @@ final class GenerationViewModel: ObservableObject {
         lastFailure = FailureDiagnostics.latest(documentsDirectory: documentsDirectory)
         // Build 21: same for the last stopped run's record.
         lastInterruption = InterruptionDiagnostics.latest(documentsDirectory: documentsDirectory)
+        // Build 25: same for the last storage cleanup's record.
+        lastCleanup = CleanupDiagnostics.latest(documentsDirectory: documentsDirectory)
         print(String(format: "SongSpike launch: footprint %.0f MB, available %.0f MB, per-app limit ≈ %.0f MB",
                      liveMemoryMB, availableMemoryMB, limitMB))
         // Build 7: the same line persisted to Documents/launch.json —
@@ -650,6 +660,61 @@ final class GenerationViewModel: ObservableObject {
         // and the foreground before any snapshot may advance the
         // restored intent (LaunchGate).
         launchGate.finishRestore()
+        // Build 25: the launch storage pass — reclaim folders
+        // this device's catalogue no longer names (the old
+        // bf16 turbo on a phone, the retired Gemma folders),
+        // then measure what Models actually holds. Off the main
+        // thread, after the restore pass; a live download run's
+        // folders are protected (see runModelCleanup).
+        runModelCleanup()
+    }
+
+    // MARK: - Storage cleanup (Build 25)
+
+    /// One orphan-cleanup pass + storage re-measure, off the
+    /// main thread. Runs at launch and after any download
+    /// completes. The protection set is the folders a LIVE
+    /// download run may be writing into — never a persisted
+    /// plan's, whose stale entries are the cleanup's targets.
+    /// A pass that removes something persists its record
+    /// (CleanupDiagnostics) and republishes the Models picture;
+    /// an empty pass only republishes the picture.
+    private func runModelCleanup() {
+        let tier = tier
+        let documents = documentsDirectory
+        var protected = downloader.activeRunFolderNames()
+        if gemmaDownloader.isRunActive() {
+            protected.insert(GemmaBundle.current.folderName)
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            let record = ModelCleanup.performCleanup(
+                tier: tier, protected: protected)
+            if let record {
+                CleanupDiagnostics.record(record, documentsDirectory: documents)
+            }
+            let summary = ModelStorageSummary.measure(tier: tier)
+            await MainActor.run {
+                guard let self else { return }
+                if let record {
+                    self.lastCleanup = record
+                    self.refreshFreeSpace()
+                }
+                self.modelStorage = summary
+            }
+        }
+    }
+
+    /// Re-measure the Models storage picture (the Models tab
+    /// calls this on appearance; download completions get it
+    /// via runModelCleanup).
+    func refreshModelStorage() {
+        let tier = tier
+        Task.detached(priority: .utility) { [weak self] in
+            let summary = ModelStorageSummary.measure(tier: tier)
+            await MainActor.run {
+                self?.modelStorage = summary
+            }
+        }
     }
 
     private func wireDownloader() {
@@ -711,6 +776,10 @@ final class GenerationViewModel: ObservableObject {
                     self.errorMessage = "\(error)"
                 }
                 self.refreshModelsReady()
+                // Build 25: a finished download is the other
+                // moment the on-disk set can have drifted from
+                // the catalogue — re-run the storage pass.
+                self.runModelCleanup()
             }
         }
     }
@@ -752,6 +821,11 @@ final class GenerationViewModel: ObservableObject {
                 // above, so no launch path is hidden here).
                 switch snapshot.status {
                 case .complete:
+                    // Build 25: the writing model's download
+                    // completing is a download completion too —
+                    // re-run the storage pass (idempotent; an
+                    // empty pass only re-measures).
+                    self.runModelCleanup()
                     self.advancePendingIntentIfPermitted()
                 case .failed(let message):
                     if self.pendingCreateStyle != nil {

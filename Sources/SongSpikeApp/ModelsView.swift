@@ -85,9 +85,11 @@ struct ModelsView: View {
                 }
                 musicModelsSection
                 writingModelSection
+                storageSection
                 sourceSection
             }
             .navigationTitle("Models")
+            .onAppear { viewModel.refreshModelStorage() }
         }
     }
 
@@ -308,6 +310,50 @@ struct ModelsView: View {
             Text("Writing model")
         } footer: {
             Text("Gemma writes each song's title and lyrics on this device, then unloads before the music models perform it — the two are never in memory at once.")
+        }
+    }
+
+    // MARK: - Storage (Build 25)
+
+    /// What the app actually holds on this device: one row per
+    /// bundle in this device's model set with its on-disk size,
+    /// the honest total of everything under Models/, and — when
+    /// a cleanup has run — the line saying what it reclaimed.
+    /// André's "it should take less space" made visible, and
+    /// kept visible.
+    private var storageSection: some View {
+        Section {
+            if let storage = viewModel.modelStorage {
+                ForEach(storage.entries, id: \.folderName) { entry in
+                    HStack {
+                        Text(entry.name)
+                        Spacer()
+                        Text(entry.present
+                                ? Format.bytes(entry.bytes)
+                                : "Not downloaded")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Text("Total model storage")
+                        .fontWeight(.semibold)
+                    Spacer()
+                    Text(Format.bytes(storage.totalBytes))
+                        .fontWeight(.semibold)
+                }
+            } else {
+                Text("Measuring…")
+                    .foregroundStyle(.secondary)
+            }
+            if let cleanup = viewModel.lastCleanup {
+                Label(cleanup.oneLine, systemImage: "trash")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Storage")
+        } footer: {
+            Text("Model folders from earlier versions that are no longer part of this device's model set are removed automatically — the cleanup above is the record. The total counts everything the app holds in its models folder.")
         }
     }
 

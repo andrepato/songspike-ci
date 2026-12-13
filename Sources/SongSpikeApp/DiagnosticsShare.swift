@@ -62,6 +62,8 @@ enum DiagnosticsFileCatalog {
          "Every recorded failure with its concrete reason: the stage and sub-step reached, the full error, and the model files' state on disk."),
         ("interruption-diagnostics.jsonl", "Share interruption diagnostics",
          "Every recorded stop that was not a failure: who or what stopped the run (a confirmed Cancel tap and which button, the app leaving the foreground, or a source that was not recorded), the stage reached, and the memory at the stop."),
+        ("cleanup-diagnostics.jsonl", "Share cleanup record",
+         "Every storage cleanup: which old model folders were removed, how many bytes each held, and the total reclaimed (Build 25)."),
         ("gemma-writing-log.jsonl", "Share writing log",
          "One line per writing run: model, wall time, peak memory, outcome — and, for a failure, the sub-step and error."),
         ("gemma-last-output.txt", "Share last raw writing output",

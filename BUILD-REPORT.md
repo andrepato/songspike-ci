@@ -3227,3 +3227,119 @@ Diagnostics → "Last interruption" names the recorded source;
 it dies — the next launch's killed-run banner + row give the
 stage and footprint at death, which will show whether the
 plan-stage footprint actually dropped.
+
+## Build 23 — the 4-bit DiT for the phone tier (2026-12-13), SHIP HELD at the hosting step
+
+WHY. André's Build 22 run #6 (2026-12-13T07:02:40Z, iPhone 13)
+got past plan — the Build 22 cache cap worked — and died at
+load-dit, app active, thermal nominal: the bf16 DiT's eval-all +
+first-GPU-touch burst crossed the ≈2,462 MB limit between 1 Hz
+snapshots. LOAD-DIT-AUDIT-2026-12-13.md ranked the options and
+André chose, verbatim: "Build the 4-bit DiT for the phone tier."
+At-load quantisation (ditBits on the bf16 bundle) was rejected in
+the audit: the conversion pass is itself a load-shaped spike
+inside the phone budget, on every run.
+
+THE BUNDLE (produced locally on this VM, no rented compute).
+Source: mlx-community/ACE-Step-1.5-turbo-bf16 @ pinned revision
+017ae1ba…, downloaded from HF and SHA-256-verified against the
+blobs API (model.safetensors 4,787,825,596 B, b9018e25…04f92;
+silence_latent fd85271a…09000). Quantised with Python MLX (CPU)
+— mx.quantize, affine, group 64, 4 bits — replicating the
+engine's own quantizeDiT predicate exactly: every Linear under
+decoder.layers.* (24 layers × 11 = 264 Linears), nothing else.
+Producer + verifier: dit-4bit/quantize_dit.py / verify_dit.py
+(in the project root, outside the repo trees).
+
+VERIFICATION (off-device, verify_dit.py — ALL OK):
+- Key contract: 1,205 keys = the bf16 set with each quantized
+  Linear's weight joined by scales + biases — the exact set the
+  Swift module tree expects after quantizeDiT, so
+  WeightIO.apply's 0-missing / 0-unused contract holds.
+- Packed shapes/dtypes: uint32 [out, in/8], bf16 scales/biases
+  [out, in/64] for all 264.
+- All 413 passthrough tensors bit-identical to the source.
+- Dequant rel-RMSE vs bf16 (MLX's own dequantize): min 0.088,
+  median 0.095, max 0.106 — uniform, sane 4-bit affine error.
+  No quality claim: André's ear is the gate.
+- config.json = source config + {"group_size": 64, "bits": 4,
+  "mode": "affine"}; silence_latent byte-identical.
+- Byte split: bundle 2,617,333,955 B total. The decoder Linears
+  drop 3,019,898,880 B → 849,346,560 B. The passthrough
+  remainder (condition encoder, FSQ tokenizer/detokenizer,
+  decoder proj_in/out, norms) is 1,767,846,156 B of bf16 — so
+  the audit's ~1.2–1.5 GB whole-bundle estimate was low: it
+  priced the decoder, not the remainder quantizeDiT leaves
+  alone. The thing that had to shrink — the denoise working
+  set — did, by 3.6×.
+- model.safetensors sha256 f482564d…a4081fa; config.json
+  ae65bdba…4bc78.
+- NOT done: loading the bundle through the Swift pipeline on
+  this host — mlx-swift's Cmlx does not build on this Linux VM
+  (its CUDA backend wants a CUDA toolkit; the engine's full
+  compile check is the macOS CI, as in every prior build). The
+  format proof above uses the same MLX core ops the runtime
+  dequantises with.
+
+ENGINE CHANGES (vendored ACEStepCore):
+- ACEStepConfig gains `quantization: QuantizationConfig?`.
+- ACEStepModel.load mirrors Qwen3LM.load: a config quantization
+  block builds the decoder's QuantizedLinears BEFORE the
+  weights land (affine only, else badConfig); isPreQuantized
+  accessor added.
+- ACEStepPipeline: init checks the DiT config contract from
+  config.json alone (mirrors the planner check); loadModel
+  validates a pre-quantised bundle against ditBitsStored and
+  never re-quantises on top; a bf16 bundle + ditBits still
+  quantises at load as before.
+- Micro-smoothing (the audit's option (a), folded in): WeightIO
+  .load evaluates in chunks of 64 tensors instead of one
+  eval-all; WeightIO.apply drops its duplicate whole-model
+  eval (every caller passes load's already-evaluated arrays).
+
+APP CHANGES:
+- PlannerTier: ditBits (int4 = 4, int8 = nil), turboRepoID /
+  turboFolderName per tier. int8 keeps the upstream bf16 turbo
+  untouched; int4 uses andrepato/ACE-Step-1.5-turbo-dit-4bit.
+- ModelBundles.repos(for:) takes the turbo repo from the tier
+  (int4 approx 2,617 MB). The engine adapter resolves the
+  per-tier turbo folder and passes ditBits: tier.ditBits.
+- Revision pin for the new repo lands with the upload (below):
+  until the repo exists there is no commit SHA to pin, and no
+  SHA has been invented for it.
+
+TESTS: TierMemoryTests extended 5 → 12 checks (tier → DiT
+selection: ditBits, repo IDs, folder names, side-by-side
+folders) — 12/12. All prior suites green on the host:
+SongParser ALL PASS, SourceRacing ALL PASS, FailureDiagnostics
+ALL PASS, InterruptionDiagnostics ALL PASS, DiagnosticsShare
+ALL PASS, TrustLogic ALL PASS, GemmaCatalogue ALL PASS. All app
+Swift files parse clean; the changed vendor files parse clean.
+
+SHIP: HELD — hosting is André's step, and it is the ONLY
+blocker. The bundle must live on Hugging Face (the app's
+established distribution: HF repos, pinned revisions, blobs-API
+SHA-256), under André's account — `andrepato` exists on HF
+(verified via the API; 0 models) and the catalogue already
+names andrepato/ACE-Step-1.5-turbo-dit-4bit — but no HF write
+token exists on this VM, and creating/using his credential is
+his action. Prepared for him: the bundle staged at
+dit-4bit/out/ (model.safetensors, config.json,
+silence_latent.safetensors, README.md model card, LICENSE,
+NOTICE) and dit-4bit/upload_bundle.py, which takes HF_TOKEN
+from the environment, creates the repo, uploads, and prints
+the HEAD commit SHA. On his upload: pin that SHA in
+ModelBundles.revision(for:), push both repos, CI, sign,
+upload, verify — the proven chain, unchanged. Code is
+committed LOCALLY in both trees (not pushed: a mirror push
+would trigger CI against a repo that does not exist yet).
+
+ANDRÉ'S STEPS (the only ones): (1) run the upload — either
+`HF_TOKEN=<his write token> python3 dit-4bit/upload_bundle.py`
+here, or upload the five files at dit-4bit/out/ to a new model
+repo named ACE-Step-1.5-turbo-dit-4bit on huggingface.co — and
+tell Muse the commit SHA it prints. (2) After the ship
+completes: TestFlight → Build 23 → Models → the phone tier
+downloads the new 2.6 GB turbo bundle → Create → full 60 s run
+on the iPhone 13. The song finishing is the fit verdict; how
+the 4-bit DiT sounds is his ear-gate, unjudged by anyone else.

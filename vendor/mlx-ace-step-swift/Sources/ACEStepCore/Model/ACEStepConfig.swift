@@ -3,7 +3,10 @@
 import Foundation
 
 /// `AceStepConfig` (acestep/models/common/configuration_acestep_v15.py) as the turbo checkpoint resolves it.
+/// `quantization` is present only on a pre-quantised DiT bundle (Build 23's phone-tier 4-bit turbo, produced offline
+/// by quantising the bf16 checkpoint's decoder Linears) and absent on the upstream bf16 ones.
 public struct ACEStepConfig: Codable, Sendable {
+    public var quantization: QuantizationConfig?
     public var hidden_size: Int
     public var intermediate_size: Int
     public var num_hidden_layers: Int

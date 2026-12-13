@@ -51,10 +51,22 @@ public final class ACEStepModel: Module {
         quantize(model: self, groupSize: groupSize, bits: bits) { path, m in m is Linear && path.hasPrefix("decoder.layers.") }
     }
 
+    /// The bundle shipped pre-quantised (`config.json` carries mlx-lm's `quantization` block): its decoder Linears were
+    /// built as `QuantizedLinear` before the weights landed, so a quantise-at-load must not be applied on top.
+    public var isPreQuantized: Bool { config.quantization != nil }
+
     /// Loads `ACE-Step-1.5-turbo-<dtype>/` (model.safetensors + config.json + silence_latent.safetensors).
+    /// A pre-quantised bundle (the phone tier's 4-bit DiT, Build 23) has its decoder Linears replaced by
+    /// `QuantizedLinear`s of the config's group size / bits FIRST, so the key contract then expects `weight`
+    /// (packed uint32) + `scales` + `biases` per Linear — the layout the package's quantise-at-load path
+    /// (`quantizeDiT`) produces and the offline quantiser writes (the Qwen3LM pre-quantised-planner pattern).
     public static func load(_ dir: URL, dtype: DType?) throws -> (ACEStepModel, MLXArray) {
         let c = try ConfigIO.load(ACEStepConfig.self, from: dir.appendingPathComponent("config.json"))
         let m = ACEStepModel(c)
+        if let q = c.quantization {
+            guard q.mode == nil || q.mode == "affine" else { throw ACEStepError.badConfig("quantization mode \(q.mode!) is not handled (affine only)") }
+            m.quantizeDiT(groupSize: q.group_size, bits: q.bits)
+        }
         let arrays = try WeightIO.load(dir.appendingPathComponent("model.safetensors"), dtype: dtype)
         try WeightIO.apply(arrays, to: m, component: dir.lastPathComponent)
         let sil = try WeightIO.load(dir.appendingPathComponent("silence_latent.safetensors"), dtype: nil)

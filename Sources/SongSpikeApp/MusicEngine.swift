@@ -70,6 +70,46 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
         case .int4: return "ACE-Step-1.5-planner-1.7B-4bit"
         }
     }
+
+    /// Build 23: the DiT quantisation this tier asks the engine for.
+    /// The int8 (iPad) tier keeps the bf16 DiT exactly as measured —
+    /// nil, no quantisation anywhere. The int4 (phone) tier asks for
+    /// 4 bits, satisfied NOT by quantising at load (the audit showed
+    /// the conversion pass itself spikes inside the phone's ≈2,462 MB
+    /// budget — LOAD-DIT-AUDIT-2026-12-13) but by the pre-quantised
+    /// bundle below: its config.json carries the quantization block,
+    /// the loader builds QuantizedLinears before the weights land,
+    /// and the pipeline validates the bits match this ask.
+    var ditBits: Int? {
+        switch self {
+        case .int8: return nil
+        case .int4: return 4
+        }
+    }
+
+    /// Turbo (DiT) bundle repo for this tier on Hugging Face. The
+    /// int8 tier keeps the upstream bf16 turbo every measurement used.
+    /// The int4 tier's repo is OUR pre-quantised 4-bit DiT — no
+    /// upstream repo exists (the audit verified mlx-community ships
+    /// pre-quantised planners only); it was produced offline from the
+    /// pinned bf16 checkpoint by the engine's own quantisation rule
+    /// (decoder Linears, group 64, 4-bit affine) and is hosted under
+    /// André's account.
+    var turboRepoID: String {
+        switch self {
+        case .int8: return "mlx-community/ACE-Step-1.5-turbo-bf16"
+        case .int4: return "andrepato/ACE-Step-1.5-turbo-dit-4bit"
+        }
+    }
+
+    /// Local folder name for this tier's turbo bundle = the repo ID's
+    /// last component (the downloader's folder rule).
+    var turboFolderName: String {
+        switch self {
+        case .int8: return "ACE-Step-1.5-turbo-bf16"
+        case .int4: return "ACE-Step-1.5-turbo-dit-4bit"
+        }
+    }
 }
 
 /// Build 7: the mlx-swift version the vendored engine is pinned to

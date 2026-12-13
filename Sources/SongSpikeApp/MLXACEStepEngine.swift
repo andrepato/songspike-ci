@@ -96,8 +96,11 @@ struct MLXACEStepEngine: MusicEngine {
             // ACEStepBundles' own *Name constants for the engine-side
             // equivalents — turbo / planner-8bit / planner-4bit / vae
             // agree, the text encoder does not, hence explicit URLs).
+            // Build 23: the turbo folder is per-tier too — the phone
+            // tier's folder holds the pre-quantised 4-bit DiT bundle,
+            // the iPad tier's the upstream bf16 turbo.
             let bundles = ACEStepBundles(
-                turbo: bundlesDirectory.appendingPathComponent("ACE-Step-1.5-turbo-bf16"),
+                turbo: bundlesDirectory.appendingPathComponent(tier.turboFolderName),
                 planner: bundlesDirectory.appendingPathComponent(tier.plannerFolderName),
                 textEncoder: bundlesDirectory.appendingPathComponent("ACE-Step-1.5-text-encoder-bf16"),
                 vae: bundlesDirectory.appendingPathComponent("ACE-Step-1.5-vae-fp32")
@@ -105,11 +108,15 @@ struct MLXACEStepEngine: MusicEngine {
 
             // plannerBits matches the pre-quantised planner bundle for
             // the tier; the engine validates the match and throws on a
-            // mismatch (ACEStepPipeline.init).
+            // mismatch (ACEStepPipeline.init). Build 23: ditBits is the
+            // same contract for the DiT — the phone tier's 4 matches
+            // its pre-quantised bundle's config; the iPad tier passes
+            // nil and loads the bf16 DiT untouched.
             var pipe: ACEStepPipeline? = try ACEStepPipeline(
                 bundles: bundles,
                 dtype: .bfloat16,
-                plannerBits: tier.plannerBits
+                plannerBits: tier.plannerBits,
+                ditBits: tier.ditBits
             )
 
             var req = ACEStepRequest(

@@ -234,6 +234,15 @@ public final class ACEStepPipeline {
         if let q = plannerConfig.quantization, let plannerBits, plannerBits != q.bits {
             throw ACEStepError.badConfig("planner bundle \(bundles.planner.lastPathComponent) is \(q.bits)-bit; \(plannerBits)-bit was asked for")
         }
+        // The same contract for the DiT (Build 23): a pre-quantised
+        // turbo bundle (config.json carries the quantization block)
+        // must match the tier's ditBits ask, checked here from
+        // config.json alone; the full check on the loaded model runs
+        // in loadModel.
+        let ditConfig = try ConfigIO.load(ACEStepConfig.self, from: bundles.turbo.appendingPathComponent("config.json"))
+        if let q = ditConfig.quantization, let ditBits, ditBits != q.bits {
+            throw ACEStepError.badConfig("DiT bundle \(bundles.turbo.lastPathComponent) is \(q.bits)-bit; \(ditBits)-bit was asked for")
+        }
     }
 
     // MARK: per-stage loaders / releases (Build 5)
@@ -242,7 +251,16 @@ public final class ACEStepPipeline {
     public func loadModel() throws -> ACEStepModel {
         if let _model { return _model }
         let (m, s) = try ACEStepModel.load(bundlesStored.turbo, dtype: dtypeStored)
-        if let ditBitsStored { m.quantizeDiT(groupSize: groupSizeStored, bits: ditBitsStored); eval(m.parameters()) }
+        if let q = m.config.quantization {
+            // A pre-quantised bundle (Build 23, the phone tier's 4-bit
+            // DiT): ACEStepModel.load already built its decoder
+            // Linears as QuantizedLinear — a quantise-at-load on top
+            // would be wrong; a different tier asked for is a mismatch
+            // (the loadPlanner contract, mirrored).
+            if let ditBitsStored, ditBitsStored != q.bits { throw ACEStepError.badConfig("DiT bundle \(bundlesStored.turbo.lastPathComponent) is \(q.bits)-bit; \(ditBitsStored)-bit was asked for") }
+        } else if let ditBitsStored {
+            m.quantizeDiT(groupSize: groupSizeStored, bits: ditBitsStored); eval(m.parameters())
+        }
         _model = m; _silence = s
         return m
     }

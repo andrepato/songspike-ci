@@ -1,5 +1,6 @@
 // TierMemoryTests — host tests for the Build 22 per-tier MLX cache
-// ceiling (PlannerTier.mlxCacheLimitBytes).
+// ceiling (PlannerTier.mlxCacheLimitBytes) and the Build 23 tier →
+// DiT selection (PlannerTier.ditBits / turboRepoID / turboFolderName).
 //
 // Why this exists: through Build 21 the engine adapter capped the
 // MLX buffer cache at 1 GiB on every tier. The cache holds freed
@@ -45,6 +46,27 @@ expect(PlannerTier.int4.mlxCacheLimitBytes < PlannerTier.int8.mlxCacheLimitBytes
 // unchanged (Build 22 touches memory policy, not the tiers' models).
 expect(PlannerTier.int4.plannerBits == 4 && PlannerTier.int8.plannerBits == 8,
        "planner bits unchanged (int4=4, int8=8)")
+
+// Build 23: tier → DiT selection. The phone tier asks for 4 bits
+// and downloads the pre-quantised 4-bit DiT bundle produced for it;
+// the iPad tier asks for nothing (nil) and keeps the upstream bf16
+// turbo untouched. The folder is the repo ID's last component (the
+// downloader's folder rule), which is what the engine adapter
+// resolves under the models directory.
+expect(PlannerTier.int4.ditBits == 4,
+       "int4 tier asks the engine for a 4-bit DiT")
+expect(PlannerTier.int8.ditBits == nil,
+       "int8 tier asks for no DiT quantisation (bf16 as measured)")
+expect(PlannerTier.int4.turboRepoID == "andrepato/ACE-Step-1.5-turbo-dit-4bit",
+       "int4 turbo repo is the pre-quantised 4-bit DiT")
+expect(PlannerTier.int4.turboFolderName == "ACE-Step-1.5-turbo-dit-4bit",
+       "int4 turbo folder is its repo's last component")
+expect(PlannerTier.int8.turboRepoID == "mlx-community/ACE-Step-1.5-turbo-bf16",
+       "int8 turbo repo stays the upstream bf16")
+expect(PlannerTier.int8.turboFolderName == "ACE-Step-1.5-turbo-bf16",
+       "int8 turbo folder stays the bf16 repo's last component")
+expect(PlannerTier.int4.turboFolderName != PlannerTier.int8.turboFolderName,
+       "the two tiers' turbo bundles sit side by side, never aliased")
 
 print(failures == 0 ? "TierMemoryTests: ALL PASS (\(checks) checks)" : "TierMemoryTests: \(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

@@ -62,7 +62,13 @@ enum ModelBundles {
 
     static func repos(for tier: PlannerTier) -> [BundleRepo] {
         [
-            BundleRepo(repoID: "mlx-community/ACE-Step-1.5-turbo-bf16", approxMegabytes: 4_500),
+            // Build 23: the turbo repo is per-tier — int8 keeps the
+            // upstream bf16 turbo; int4 downloads our pre-quantised
+            // 4-bit DiT (2,617 MB instead of 4,788 MB: the decoder
+            // Linears drop 3,020 MB → 849 MB; the encoder / FSQ /
+            // non-layer remainder stays bf16, exactly as the
+            // engine's own quantizeDiT predicate leaves it).
+            BundleRepo(repoID: tier.turboRepoID, approxMegabytes: tier == .int8 ? 4_500 : 2_617),
             BundleRepo(repoID: tier.plannerRepoID, approxMegabytes: tier == .int8 ? 2_400 : 1_700),
             BundleRepo(repoID: "mlx-community/ACE-Step-1.5-text-encoder-bf16", approxMegabytes: 1_100),
             BundleRepo(repoID: "mlx-community/ACE-Step-1.5-vae-fp32", approxMegabytes: 600),
@@ -71,7 +77,8 @@ enum ModelBundles {
 
     /// Application Support/Models — the `bundlesDirectory` handed to the
     /// engine adapter. One subfolder per repo; both tiers share the
-    /// turbo / text-encoder / VAE folders, planners sit side by side.
+    /// text-encoder / VAE folders, while planners and (Build 23) the
+    /// turbo bundles sit side by side per tier.
     /// The adapter resolves the four per-bundle URLs from this root
     /// (verified against the engine source 2026-11-16).
     static var modelsDirectory: URL {

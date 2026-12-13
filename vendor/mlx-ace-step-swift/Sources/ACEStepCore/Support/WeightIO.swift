@@ -34,11 +34,22 @@ public enum WeightIO {
         guard FileManager.default.fileExists(atPath: url.path) else { throw ACEStepError.missingFile(url.path) }
         return try Device.withDefaultDevice(.cpu) { () throws -> [String: MLXArray] in
             var out = [String: MLXArray]()
+            // Build 23 (load-transient smoothing): evaluate in chunks of
+            // 64 tensors instead of one eval-all. MLX safetensors arrays
+            // are file-backed until touched; a single eval over a whole
+            // bundle materialises it in one burst — on the phone tier
+            // that burst is the load-dit spike (LOAD-DIT-AUDIT
+            // 2026-12-13). Chunking spreads the same touches out; the
+            // arrays are all evaluated before this returns, exactly as
+            // before, so no caller-visible behaviour changes.
+            var pending: [MLXArray] = []
             for (k, v) in try loadArrays(url: url) {
                 let floating = [DType.float16, .bfloat16, .float32].contains(v.dtype)
                 if floating, let d = dtype, !keepFP32(k), v.dtype != d { out[k] = v.asType(d) } else { out[k] = v }
+                pending.append(out[k]!)
+                if pending.count >= 64 { eval(pending); pending.removeAll(keepingCapacity: true) }
             }
-            eval(Array(out.values))
+            eval(pending)
             return out
         }
     }
@@ -56,7 +67,12 @@ public enum WeightIO {
         }
         try module.update(parameters: ModuleParameters.unflattened(arrays), verify: [.noUnusedKeys, .shapeMismatch])
         module.train(false)
-        eval(module.parameters())
+        // Build 23: no second whole-model eval here — every array was
+        // already evaluated by `WeightIO.load` before landing, so the
+        // update only rebinds evaluated arrays. The old
+        // `eval(module.parameters())` re-touched the entire bundle in
+        // one call, doubling the load burst (LOAD-DIT-AUDIT
+        // 2026-12-13). Every apply caller passes load's output.
         arrays.removeAll()
     }
 }

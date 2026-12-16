@@ -3901,3 +3901,90 @@ reached and the per-stage peaks will name the stage that
 held it — and the stage label will separate load-planner
 (weights) from prefill (first forward). Paste the row;
 the spike, if there is one, is measured this time.
+
+## Build 28 — iPad experience alignment + writing-model Download fix (2026-12-16), SHIPPED VALID
+
+WHY. André: "Something wrong on Songspike on iPad experience is
+not the same as on IPhone align it do I can test" — plus, folded
+in the same evening: "Also download writing model button doesn't
+work."
+
+ALIGNMENT (full audit in IPAD-ALIGNMENT-2026-12-16.md). The app
+has ONE SwiftUI code path for both devices (no idiom/size-class
+branching anywhere). Divergences found: (1) Tab bar — iPadOS 26
+renders the default TabView as a floating top capsule (sidebar-
+adaptable) while iPhone gets the bottom bar; FIXED with
+.tabViewStyle(.tabBarOnly) on the root TabView. (2) Share
+sheets — ActivityShareSheet presented a bare
+UIActivityViewController, which is a popover on iPad and needs
+an anchor; FIXED by anchoring the popover to screen centre in
+makeUIViewController (no iPhone effect). (3) Tier jargon in
+primary UI — Models "Ready (int8/int4 tier)" → "Ready"; the
+bundles-not-downloaded error no longer names the tier (tier
+stays in run log/Diagnostics data). (4) Orientation set —
+alignment ATTEMPTED and REJECTED by ASC (90474): a multitasking
+iPad app must support all four orientations; PortraitUpsideDown
+in the ~ipad set is validation-forced and was restored. NOT
+changed: model tiers (hardware adaptations), download size
+labels (factual per-tier sizes), defaults (already identical:
+60 s default, same flow/screens/controls), BGContinued
+(downloads only, both devices, per the Build 11 foreground-only
+generation contract).
+
+WRITING-MODEL DOWNLOAD FIX. Root cause: GemmaDownloader trusted
+the persisted state file's completed+hashVerified flags by name
+only (allSettledLocked), the state file is shared across
+catalogue generations by design, and Build 9's 4B catalogue had
+exactly the same 8 file names as the 1B (verified in git,
+ea64be6). André's iPad completed the 4B in Build 9; Build 25's
+cleanup removed the 4B folder (directories only) but not the
+state file — so every Download tap took the settled
+early-return, wrote a .complete marker into the empty 1B
+folder, and emitted .complete while GemmaBundle.isDownloaded
+(disk truth) stayed false: button never left the screen, no
+download, no error. FIX: reconcileStateWithCatalogue() at init
+rebuilds state from the current catalogue and resets any
+completed/verified claim that cannot prove itself on disk at
+the current pinned size (GemmaBundle.settledEntryIsTrustworthy);
+start()'s settled early-return additionally requires
+GemmaBundle.isDownloaded (Build 24's disk-truth lesson, Gemma
+edition). Host: GemmaCatalogueTests ALL PASS incl. 5 new trust
+checks pinned to the exact 4B/1B collision; StorageCleanup
+29/29, TrustLogic, TierMemory 31/31, Interruption, SnapshotPeak
+17/17 ALL PASS; all sources parse clean.
+
+RELEASE RECORD. Code pushed BEFORE building: songspike
+b184c06 + 559e2c1 + 0b45df2, ci mirror f442ce6 + 00063ad +
+ff9b57d (trees verified identical). CI 49892974323 SUCCESS —
+its upload REJECTED (90474, orientation edit; read from the
+buildUpload state via API; the poll printed "no build record"
+with elapsed throughout, never silently). CI 49904924387:
+attempt 1 died on GitHub macOS runner capacity (job never
+acquired), rerun SUCCESS (20m59s). Artifact verified: arm64
+Mach-O; bundle com.andrepato.songspike; Cmlx default.metallib
+exactly 2,388,216 B; binary carries the 4-bit repo ID and the
+reconcileStateWithCatalogue symbol; dSYM UUID
+AAC26D07-BA95-33B2-99BC-5BDB85E0D846 == app LC_UUID.
+prepare_spike.py 28; signed ONCE, printed zsign command, NO -e;
+signed entitlements carry
+com.apple.developer.kernel.increased-memory-limit. Upload via
+upload_spike.py (BUILD=28): buildUpload
+d93832f4-44cb-4843-a643-6979f8bbdaf8, asset COMPLETE, zero
+errors/warnings (the same evening's earlier attempt hit two
+ASC 500 UNEXPECTED_ERRORs — Apple server-side; commit retried
+against the same buildUploadFile and landed COMPLETE). IPA
+SongSpike-28.ipa, 12,389,901 B, zero Symbols entries. Live ASC
+API: processingState VALID, version 28, expired false,
+usesNonExemptEncryption false (finalize PATCH 409 = already
+set). Internal Testers assigned (204), build in the group's
+builds list (API-verified); André's tester state INSTALLED
+(API-verified). dSYM preserved (CI artifact + artifact28/ +
+SongSpike.app.dSYM + stage28/); Symbols upload NOT attempted
+(90171; Transporter remains un-ordered). No money spent.
+
+ANDRÉ'S TEST: update to Build 28 in TestFlight on the iPad (do
+NOT delete/reinstall): same bottom tab bar as iPhone; Models →
+writing model Download now starts the real 1B download (the
+Build 9-era state is reconciled at first launch); then one
+full 60 s song and paste Copy diagnostics — per-stage peaks
+incl. load-dit ride along, as on iPhone.

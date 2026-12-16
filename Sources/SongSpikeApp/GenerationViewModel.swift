@@ -1014,7 +1014,10 @@ final class GenerationViewModel: ObservableObject {
         // repo that had never been downloaded).
         refreshModelsReady()
         guard modelsReady else {
-            errorMessage = "Model bundles for the \(tier.rawValue) tier are not downloaded yet."
+            // Build 28 (iPad alignment): no tier name in the
+            // user-facing sentence — the same state read
+            // "int8 tier" on iPad and "int4 tier" on iPhone.
+            errorMessage = "The music models are not downloaded yet."
             return
         }
         // Build 4 pre-flight: a corrupt model file gets a clear

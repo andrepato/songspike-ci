@@ -28,6 +28,16 @@ struct ContentView: View {
                 .tabItem { Label("Songs", systemImage: "music.note.list") }
                 .tag(2)
         }
+        // Build 28 (iPad alignment, André's order 2026-12-16 —
+        // "experience is not the same as on iPhone"): iPadOS 26
+        // renders the default TabView as a floating capsule at
+        // the TOP of the window on iPad (and can adapt it into a
+        // sidebar), while the iPhone gets the conventional
+        // bottom tab bar — same binary, visibly different app.
+        // `.tabBarOnly` pins the conventional bottom tab bar on
+        // every device, so the iPad presents exactly the tabs
+        // the iPhone does. No-op in effect on iPhone.
+        .tabViewStyle(.tabBarOnly)
         .environmentObject(viewModel)
         .environmentObject(player)
         .onChange(of: viewModel.lastOutputURL) { _, newURL in
@@ -93,9 +103,27 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     let item: ShareItem
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(
+        let controller = UIActivityViewController(
             activityItems: [FileActivityItemSource(url: item.url, subject: item.subject)],
             applicationActivities: nil)
+        // Build 28 (iPad alignment): on iPad the activity
+        // controller presents as a POPOVER, and a popover with
+        // no anchor (sourceView/sourceRect) is the classic
+        // iPad-only share failure — the sheet either refuses to
+        // present or traps, while the same button works on
+        // iPhone where the controller is full-screen. Anchor it
+        // to the centre of the screen so every share button in
+        // Diagnostics / Songs / Create presents on iPad exactly
+        // as it does on iPhone. No effect on iPhone (the popover
+        // controller is unused in the full-screen presentation).
+        if let popover = controller.popoverPresentationController {
+            popover.sourceView = controller.view
+            let screen = UIScreen.main.bounds
+            popover.sourceRect = CGRect(
+                x: screen.midX, y: screen.midY, width: 0, height: 0)
+            popover.permittedArrowDirections = []
+        }
+        return controller
     }
 
     func updateUIViewController(

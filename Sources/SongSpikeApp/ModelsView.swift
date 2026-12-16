@@ -157,7 +157,16 @@ struct ModelsView: View {
                 // different truths — while the launch/repair
                 // scan is checking the ready files, a second
                 // line says so instead of a bare ready.
-                Label("Ready (\(viewModel.tier.rawValue) tier)",
+                // Build 28 (iPad alignment): the label no longer
+                // names the quantisation tier — iPad read
+                // "Ready (int8 tier)" and iPhone "Ready (int4
+                // tier)" for the same state. The tier is a
+                // hardware adaptation (bundle choice), not part
+                // of the experience; it stays recorded in the
+                // run log and Diagnostics data, where it is
+                // measurement, not UI. Plain "Ready" now matches
+                // the writing-model entry below on every device.
+                Label("Ready",
                       systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                 if viewModel.downloadSnapshot.isValidating {

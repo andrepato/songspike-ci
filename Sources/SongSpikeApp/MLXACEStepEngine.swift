@@ -99,19 +99,36 @@ struct MLXACEStepEngine: MusicEngine {
             // Build 23: the turbo folder is per-tier too — the phone
             // tier's folder holds the pre-quantised 4-bit DiT bundle,
             // the iPad tier's the upstream bf16 turbo.
+            // Build 29: the phone tier's DiT is the SPLIT bundle —
+            // the two halves' folders go in as turboConditions /
+            // turboDecoder and the engine sequences them (never
+            // resident together). The `turbo` URL keeps pointing at
+            // the retired whole-bundle folder, which split mode
+            // never reads (the pipeline checks the halves' file
+            // contracts instead); the iPad tier passes no split
+            // URLs and its whole-bundle path is byte-for-byte the
+            // one every iPad measurement used.
             let bundles = ACEStepBundles(
                 turbo: bundlesDirectory.appendingPathComponent(tier.turboFolderName),
                 planner: bundlesDirectory.appendingPathComponent(tier.plannerFolderName),
                 textEncoder: bundlesDirectory.appendingPathComponent("ACE-Step-1.5-text-encoder-bf16"),
-                vae: bundlesDirectory.appendingPathComponent("ACE-Step-1.5-vae-fp32")
+                vae: bundlesDirectory.appendingPathComponent("ACE-Step-1.5-vae-fp32"),
+                turboConditions: tier == .int4
+                    ? bundlesDirectory.appendingPathComponent(tier.ditConditionsFolderName) : nil,
+                turboDecoder: tier == .int4
+                    ? bundlesDirectory.appendingPathComponent(tier.ditDecoderFolderName) : nil
             )
 
-            // plannerBits matches the pre-quantised planner bundle for
-            // the tier; the engine validates the match and throws on a
-            // mismatch (ACEStepPipeline.init). Build 23: ditBits is the
-            // same contract for the DiT — the phone tier's 4 matches
-            // its pre-quantised bundle's config; the iPad tier passes
-            // nil and loads the bf16 DiT untouched.
+            // plannerBits matches the planner bundle for the tier;
+            // the engine validates the match and throws on a
+            // mismatch (ACEStepPipeline.init). Build 23: ditBits is
+            // the same contract for the DiT — the phone tier's 4
+            // matches its pre-quantised bundle's config; the iPad
+            // tier passes nil and loads the bf16 DiT untouched.
+            // Build 29: the phone tier's plannerBits is nil — its
+            // planner is now the bf16 0.6B lite bundle, loaded
+            // exactly as gated, no contract and no at-load
+            // quantisation (see PlannerTier.plannerBits).
             var pipe: ACEStepPipeline? = try ACEStepPipeline(
                 bundles: bundles,
                 dtype: .bfloat16,
@@ -150,7 +167,19 @@ struct MLXACEStepEngine: MusicEngine {
                     progress: { phase, done, total in
                         let fraction = total > 0 ? Double(done) / Double(total) : nil
                         guard throttler.shouldForward(stage: phase, fraction: fraction) else { return }
-                        progress(EngineProgress(stage: phase, fraction: fraction))
+                        // Build 29: the MLX allocator's stats ride
+                        // every forwarded beat — sampled HERE, on
+                        // the engine thread, at the moment the
+                        // engine crosses the boundary (stage changes
+                        // always forward, so every load boundary is
+                        // sampled from inside the engine, not by the
+                        // view model's 250 ms ticker after the fact).
+                        let mlx = ACEStepMemory.stats()
+                        progress(EngineProgress(
+                            stage: phase, fraction: fraction,
+                            mlxActiveMB: Double(mlx.active) / 1_000_000,
+                            mlxCacheMB: Double(mlx.cache) / 1_000_000,
+                            mlxPeakMB: Double(mlx.peak) / 1_000_000))
                     },
                     checkpoint: {
                         // The engine's own packages pass

@@ -3988,3 +3988,69 @@ writing model Download now starts the real 1B download (the
 Build 9-era state is reconciled at first launch); then one
 full 60 s song and paste Copy diagnostics — per-stage peaks
 incl. load-dit ride along, as on iPhone.
+
+---
+
+## Build 29 — split bundle (2026-12-17) — CODE COMPLETE, NOT SHIPPED (hosting blocked)
+
+**Order:** André — "Build the split bundle now" (2026-12-17
+00:14 CET), after his Build 28 iPad diagnostics paste proved
+Cause 1 in substance (run #3, 2026-12-16T23:09:04Z, int8, 60 s,
+COMPLETED, overall peak 5,742 MB ≈ the ≈5.0–5.1 GB full
+materialisation prediction, vs ≲2 GB if collapsed).
+
+**Full note:** BUILD-29-SPLIT-BUNDLE.md (project root).
+
+**Split bundles built locally (zero spend):**
+dit-4bit/split_bundle.py re-partitioned Build 23's verified
+4-bit bundle tensor-for-tensor (no re-quantisation); every kept
+tensor verified identical (MLX array_equal, 1,177 tensors).
+conditions 1,426,833,681 B sha256 d1066ad8… (172 tensors:
+encoder + detokenizer + tokenizer.quantizer), decoder
+980,483,999 B sha256 60ddcde9… (1,005 tensors: decoder +
+null_condition_emb). Dropped: attention_pooler + acoustic proj
+(210,011,136 B, cover/edit only). Timbre caching OUT: the
+offline embedding needs the upstream PyTorch oracle (no torch
+on this VM); an unvalidated embedding would silently shift
+every song's conditioning; the 1,427 MB half already peaks
+~1.66–1.78 GB vs the ~2.46 GB limit.
+
+**Engine:** ACEStepConditionsModel / ACEStepDecoderModel (each
+half satisfies WeightIO's exact key contract; WeightIO
+untouched); generateDiTStagedSplit (conditions → eval → release
+→ decoder → crossCache → solve → LRC); edit/cover/repaint
+refuse in split mode; whole-bundle path untouched.
+ACEStepMemory.stats() added.
+
+**Catalogue:** int4 = [conditions, decoder, lite planner, text
+encoder, VAE]; lite planner mlx-community/ACE-Step-1.5-planner-
+0.6B-bf16 pinned a79448e90aac930467b2626d694f18d7eef73d64 (HEAD
+verified live; bf16, no quantization block → plannerBits nil).
+int8 catalogue unchanged. ModelCleanup historical list reclaims
+the retired whole bundle + 1.7B-4bit planner (≈4.35 GB).
+
+**Instrumentation:** kernel lifetime peak (rusage_info_v4) in
+every snapshot write + run record (kernel_peak_mb, mlx_peak_mb
+CSV columns appended); MLX stats on every engine progress beat;
+fresh sample at each stage change for closing-stage
+attribution; killed rows carry the kernel peak.
+
+**Tests:** TierMemory 42, StorageCleanup 30, SnapshotPeak 20,
+plus InterruptionDiagnostics / TrustLogic / GemmaCatalogue /
+FailureDiagnostics / DiagnosticsShare / SongParser /
+SourceRacing — ALL PASS (Linux Swift 6.2). All app + engine
+Swift parse-clean. Full MLX typecheck = macOS CI on the
+mirrored tree.
+
+**HOSTING BLOCKER — why this is not in TestFlight:** no HF
+write credential exists on this VM (hf auth list: no tokens;
+no token file; no HF_TOKEN; no HF connector). The split repos
+do not exist yet, so ModelBundles pins them to "main" under a
+DO-NOT-SHIP comment and NO build was packaged or uploaded —
+shipping against nonexistent files would break every phone
+download. dit-4bit/upload_split.py is ready: it creates
+andrepato/ACE-Step-1.5-turbo-dit-4bit-{conditions,decoder} and
+prints the SHAs to pin. Unblock = André supplies an HF write
+token via a secure route (NOT chat); then pin SHAs, re-run
+TierMemoryTests, CI → prepare 29 → zsign → upload → ASC
+verify, in that order. No money spent.

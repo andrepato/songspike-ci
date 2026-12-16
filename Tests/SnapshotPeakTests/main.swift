@@ -27,6 +27,9 @@ enum MemorySampler {
     static func footprintBytes() -> UInt64? { 500_000_000 }
     static func availableBytes() -> UInt64 { 1_962_000_000 }
     static func megabytes(_ bytes: UInt64) -> Double { Double(bytes) / 1_000_000 }
+    /// Build 29 stand-in: the kernel peak the recorder persists at
+    /// every write (the real one reads rusage_info_v4).
+    static func kernelPeakFootprintBytes() -> UInt64? { 2_440_000_000 }
 }
 
 // MARK: - Harness
@@ -73,6 +76,13 @@ expect(snap?.stagePeakMB["Writing song…"] == 1500,
        "earlier stage peaks merge in too")
 expect(snap?.peakFootprintMB == 2430,
        "peak-hold is the highest sample ever taken")
+
+// MARK: - Build 29: the kernel peak + remaining headroom ride every write
+
+expect(snap?.kernelPeakMB == 2440,
+       "kernel peak persisted from the sampler (2,440 MB stand-in)")
+expect(snap?.limitRemainingMB == 628,
+       "limit-remaining persisted = the write's available memory")
 
 // MARK: - Peak-hold never retreats
 
@@ -123,6 +133,8 @@ let legacy = try? legacyDecoder.decode(
 expect(legacy != nil, "a Build 26 leftover (no peakFootprintMB) still decodes")
 expect(legacy?.peakFootprintMB == nil,
        "a legacy leftover reports no peak-hold (nil, not a fabricated value)")
+expect(legacy?.kernelPeakMB == nil && legacy?.limitRemainingMB == nil,
+       "a legacy leftover reports no kernel peak / limit-remaining (nil, not fabricated)")
 expect(legacy?.stagePeakMB["load-planner"] == 1834,
        "legacy per-stage peaks survive the decode")
 

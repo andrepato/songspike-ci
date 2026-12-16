@@ -42,6 +42,21 @@ struct RunInProgressSnapshot: Codable, Sendable {
     /// between writes and leave no trace in the record. Optional so
     /// a Build ≤26 leftover still decodes (nil = not recorded).
     var peakFootprintMB: Double? = nil
+    /// Build 29: the kernel's lifetime peak footprint
+    /// (`ri_lifetime_max_phys_footprint`) at snapshot time — the
+    /// exact high-water mark the 250 ms sampler cannot see between
+    /// ticks (the reviewers' `ledger_phys_footprint_peak` point,
+    /// REVIEW-SYNTHESIS 2026-12-13 item 5). Refreshed at every
+    /// write from the sampler, so a killed run's leftover carries
+    /// the closest-to-death exact peak the process ever recorded.
+    /// Optional so a Build ≤28 leftover still decodes.
+    var kernelPeakMB: Double? = nil
+    /// Build 29: bytes remaining to the per-app limit at snapshot
+    /// time (`os_proc_available_memory`, MB) — the synthesis item 5
+    /// `limit_bytes_remaining`, persisted beside the peak so a
+    /// death record shows the headroom the kernel saw, not only
+    /// the footprint + available the limit is inferred from.
+    var limitRemainingMB: Double? = nil
 }
 
 final class RunInProgressRecorder: @unchecked Sendable {
@@ -66,7 +81,9 @@ final class RunInProgressRecorder: @unchecked Sendable {
             footprintMB: footprint, availableMB: available,
             memoryLimitMB: footprint + available,
             thermalState: Self.thermalStateName(),
-            appState: Self.appStateName(), stagePeakMB: [stage: footprint]
+            appState: Self.appStateName(), stagePeakMB: [stage: footprint],
+            kernelPeakMB: MemorySampler.kernelPeakFootprintBytes().map(MemorySampler.megabytes),
+            limitRemainingMB: available
         )
         lock.unlock()
         persist()
@@ -95,6 +112,11 @@ final class RunInProgressRecorder: @unchecked Sendable {
         }
         s.peakFootprintMB = max(s.peakFootprintMB ?? 0, footprintMB,
                                 s.stagePeakMB.values.max() ?? 0)
+        // Build 29: the kernel peak + remaining headroom ride every
+        // write (the kernel value is monotone, so the latest read
+        // is the run's exact high-water mark so far).
+        s.kernelPeakMB = MemorySampler.kernelPeakFootprintBytes().map(MemorySampler.megabytes)
+        s.limitRemainingMB = availableMB
         snapshot = s
         lock.unlock()
         persist()

@@ -16,12 +16,19 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
         }
     }
 
-    /// Bits for the engine's at-load planner quantisation
-    /// (ENGINE-NOTES.md: `plannerBits`).
-    var plannerBits: Int {
+    /// Bits for the engine's planner quantisation contract
+    /// (ENGINE-NOTES.md: `plannerBits`): the value the pipeline
+    /// validates against the planner bundle's config (and applies
+    /// at load to a bf16 bundle). Build 29: the int4 tier's planner
+    /// is the bf16 0.6B lite bundle, whose config carries NO
+    /// quantization block — the ask is nil, so the engine loads it
+    /// exactly as gated (PER 0.179), with no at-load conversion
+    /// spike inside the phone's budget. The int8 tier's
+    /// pre-quantised 1.7B bundle still validates against 8.
+    var plannerBits: Int? {
         switch self {
         case .int8: return 8
-        case .int4: return 4
+        case .int4: return nil
         }
     }
 
@@ -52,11 +59,19 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
         }
     }
 
-    /// Pre-quantised planner bundle for this tier on Hugging Face.
+    /// Planner bundle for this tier on Hugging Face. Build 29: the
+    /// int4 (phone) tier moves from the 1.7B int4 planner to the
+    /// 0.6B LITE planner (bf16, 1.33 GB) — its measured gate PER
+    /// 0.179 BEAT the 1.7B int4's 0.212 (ENGINE-NOTES), and the
+    /// smaller plan working set is the plan-stage margin the
+    /// iPhone 13 deaths review asked for (REVIEW-SYNTHESIS
+    /// 2026-12-13, item 4: expected plan peak ≈1.9–2.1 GB). The
+    /// engine already supports it (`.lite0_6B`); this is a
+    /// catalogue change only. The int8 tier keeps the 1.7B int8.
     var plannerRepoID: String {
         switch self {
         case .int8: return "mlx-community/ACE-Step-1.5-planner-1.7B-8bit"
-        case .int4: return "mlx-community/ACE-Step-1.5-planner-1.7B-4bit"
+        case .int4: return "mlx-community/ACE-Step-1.5-planner-0.6B-bf16"
         }
     }
 
@@ -97,6 +112,12 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
     /// pinned bf16 checkpoint by the engine's own quantisation rule
     /// (decoder Linears, group 64, 4-bit affine) and is hosted under
     /// André's account.
+    ///
+    /// Build 29: for the int4 tier this whole-bundle repo is
+    /// RETIRED — the catalogue and the engine use the two split
+    /// halves below (`ditRepoIDs`); this value remains only as the
+    /// record of what Builds 23–28 downloaded (its folder is in
+    /// ModelCleanup's historical set, reclaimed on first launch).
     var turboRepoID: String {
         switch self {
         case .int8: return "mlx-community/ACE-Step-1.5-turbo-bf16"
@@ -110,6 +131,44 @@ enum PlannerTier: String, Sendable, CaseIterable, Identifiable {
     /// ("ACE-Step-1.5-turbo-bf16" / "ACE-Step-1.5-turbo-dit-4bit").
     var turboFolderName: String {
         turboRepoID.split(separator: "/").last.map(String.init) ?? turboRepoID
+    }
+
+    // MARK: Build 29 — the split DiT (int4 tier)
+
+    /// The split halves' repos: the whole 4-bit bundle, divided
+    /// offline (`dit-4bit/split_bundle.py`, every tensor
+    /// byte-identical) into the conditions half the one-tap
+    /// conditions phase reads (encoder + detokenizer + FSQ
+    /// quantizer, 1,426,833,681 B) and the decoder half (the DiT +
+    /// null_condition_emb, 980,483,999 B). The cover/edit-only
+    /// tokenizer weights (≈210 MB) are in NEITHER half — the phone
+    /// catalogue drops them; cover/repaint stay on the whole
+    /// bundle (int8 tier). The engine loads the halves in sequence
+    /// and never holds both (ACEStepPipeline's split DiT path), so
+    /// no DiT stage carries the whole 2,617 MB any more.
+    static let ditConditionsRepoID = "andrepato/ACE-Step-1.5-turbo-dit-4bit-conditions"
+    static let ditDecoderRepoID = "andrepato/ACE-Step-1.5-turbo-dit-4bit-decoder"
+
+    /// Every DiT repo this tier's catalogue carries, in download
+    /// order: one whole bundle (int8) or the two split halves
+    /// (int4). The catalogue (`ModelBundles.repos`) is built from
+    /// this — never from `turboRepoID` alone.
+    var ditRepoIDs: [String] {
+        switch self {
+        case .int8: return [turboRepoID]
+        case .int4: return [Self.ditConditionsRepoID, Self.ditDecoderRepoID]
+        }
+    }
+
+    /// Split folder names, derived by the downloader's rule
+    /// (Build 24) — "ACE-Step-1.5-turbo-dit-4bit-conditions" /
+    /// "ACE-Step-1.5-turbo-dit-4bit-decoder". Only meaningful for
+    /// the int4 tier; the engine adapter reads them only there.
+    var ditConditionsFolderName: String {
+        Self.ditConditionsRepoID.split(separator: "/").last.map(String.init) ?? Self.ditConditionsRepoID
+    }
+    var ditDecoderFolderName: String {
+        Self.ditDecoderRepoID.split(separator: "/").last.map(String.init) ?? Self.ditDecoderRepoID
     }
 }
 
@@ -138,6 +197,16 @@ struct GenerationRequest: Sendable, Equatable {
 struct EngineProgress: Sendable {
     var stage: String
     var fraction: Double?
+    /// Build 29: the MLX allocator's own stats (MB), sampled by the
+    /// adapter on the engine thread at stage boundaries — the
+    /// allocator-side counterpart of the view model's footprint
+    /// samples, persisted per stage in the run record so the next
+    /// death (if any) is measured from inside MLX too, not only by
+    /// the 250 ms sampler the reviewers showed cannot see the
+    /// killing peak. Nil on beats that carry no sample.
+    var mlxActiveMB: Double? = nil
+    var mlxCacheMB: Double? = nil
+    var mlxPeakMB: Double? = nil
 }
 
 struct GenerationOutput: Sendable {

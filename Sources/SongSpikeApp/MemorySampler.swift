@@ -31,6 +31,29 @@ enum MemorySampler {
         return available > 0 ? UInt64(available) : 0
     }
 
+    /// Build 29: the kernel's own lifetime peak footprint for this
+    /// process — `ri_lifetime_max_phys_footprint` from
+    /// `rusage_info_v4`, the high-water mark the jetsam ledger
+    /// itself keeps. This is the number the Build 27 reviewers
+    /// (Claude + Codex) pointed at: the app's 250 ms sampler
+    /// structurally cannot see a sub-sample killing peak (the
+    /// Build 27 prefill death persisted no sample above 1,920 MB
+    /// against a ≈2,458 MB limit), while the kernel's peak is
+    /// exact by construction. Read at snapshot writes and at run
+    /// end; on a killed run the LAST snapshot's value is the
+    /// closest-to-death exact peak the record can carry. Falls
+    /// back to the current footprint when the rusage call fails.
+    static func kernelPeakFootprintBytes() -> UInt64? {
+        var info = rusage_info_v4()
+        let kr = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: rusage_info_t.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0)
+            }
+        }
+        guard kr == 0 else { return footprintBytes() }
+        return info.ri_lifetime_max_phys_footprint
+    }
+
     static func megabytes(_ bytes: UInt64) -> Double {
         Double(bytes) / 1_000_000
     }

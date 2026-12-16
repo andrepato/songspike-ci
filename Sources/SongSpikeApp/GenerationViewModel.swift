@@ -233,6 +233,10 @@ final class GenerationViewModel: ObservableObject {
     private lazy var inProgress = RunInProgressRecorder(documentsDirectory: documentsDirectory)
     /// Build 5 (fix 8): peak footprint per stage for the current run.
     private var stagePeakMB: [String: Double] = [:]
+    /// Build 29: the MLX allocator's peak per stage, from the
+    /// engine-thread samples riding the progress beats (the max the
+    /// allocator reported while each stage was current).
+    private var stageMLXPeakMB: [String: Double] = [:]
     private var lastRecorderWrite = Date.distantPast
     private var resignObserver: NSObjectProtocol?
     /// Build 14 (fix 2): the return-to-foreground observer — a
@@ -552,9 +556,19 @@ final class GenerationViewModel: ObservableObject {
                 notes: "Process died mid-run (leftover run-inprogress.json). "
                     + "Last stage \(leftover.stage), footprint \(Int(leftover.footprintMB.rounded())) MB, "
                     + "limit ≈ \(Int(leftover.memoryLimitMB.rounded())) MB, app state \(leftover.appState). "
+                    // Build 29: the kernel's exact peak from the
+                    // snapshot's last write, when the dead process
+                    // recorded one (Build 29+ snapshots) — the
+                    // number that decides per-process-limit vs
+                    // system-pressure when the JetsamEvent is not
+                    // available.
+                    + (leftover.kernelPeakMB.map {
+                        "Kernel peak \(Int($0.rounded())) MB at last write. "
+                      } ?? "")
                     + "mlx-swift \(EngineVersions.mlxSwift).",
                 lastStage: leftover.stage,
-                stagePeakMB: leftover.stagePeakMB
+                stagePeakMB: leftover.stagePeakMB,
+                kernelPeakMB: leftover.kernelPeakMB
             )
             Task {
                 var numbered = record
@@ -1050,6 +1064,7 @@ final class GenerationViewModel: ObservableObject {
         elapsedSeconds = 0
         peakMemoryMB = 0
         stagePeakMB = [:]
+        stageMLXPeakMB = [:]
         cancellation.reset()
         // Build 5 (fix 2): keep the screen awake for the whole run —
         // an auto-lock mid-generation was one of the crash paths.
@@ -1114,6 +1129,17 @@ final class GenerationViewModel: ObservableObject {
                             // Fix 1: a stage change is written to
                             // the in-progress snapshot immediately.
                             if beat.stage != self.stageLabel {
+                                // Build 29: sample FRESH at the
+                                // boundary, before the stage flips —
+                                // the closing stage gets a final
+                                // sample taken at its end, not the
+                                // ticker's last tick (the stage-
+                                // attribution lag both reviewers
+                                // flagged), and the write below
+                                // carries it. sampleMemory attributes
+                                // the sample to the still-current
+                                // (closing) stage, as it should.
+                                self.sampleMemory()
                                 self.inProgress.update(
                                     stage: beat.stage,
                                     footprintMB: self.liveMemoryMB,
@@ -1122,6 +1148,15 @@ final class GenerationViewModel: ObservableObject {
                             }
                             self.stageLabel = beat.stage
                             self.stageFraction = beat.fraction
+                            // Build 29: the beat's MLX allocator
+                            // sample belongs to the stage that just
+                            // became current (the adapter reads it
+                            // on the engine thread as the engine
+                            // crosses into the stage).
+                            if let mlxPeak = beat.mlxPeakMB {
+                                self.stageMLXPeakMB[beat.stage] = max(
+                                    self.stageMLXPeakMB[beat.stage] ?? 0, mlxPeak)
+                            }
                             // Build 11 (P0.2): no island popup for
                             // the create chain — foreground-only
                             // contract (see runGemmaChain). The
@@ -1264,7 +1299,13 @@ final class GenerationViewModel: ObservableObject {
                 outputFileName: output?.wavURL.lastPathComponent,
                 notes: notes,
                 lastStage: lastStage,
-                stagePeakMB: stagePeakMB
+                stagePeakMB: stagePeakMB,
+                // Build 29: the kernel's exact peak at run end
+                // (the sampler's peakMemoryMB above stays the
+                // 250 ms number every historical row carries) and
+                // the MLX allocator's worst stage sample.
+                kernelPeakMB: MemorySampler.kernelPeakFootprintBytes().map(MemorySampler.megabytes),
+                mlxPeakMB: stageMLXPeakMB.values.max()
             )
             do {
                 try await logger.append(record)

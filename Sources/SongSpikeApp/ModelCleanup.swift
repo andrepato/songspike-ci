@@ -99,9 +99,28 @@ enum ModelCleanup {
         "gemma-3-270m-it-4bit",
     ]
 
+    /// ACE-Step folders from retired catalogues (Build 29):
+    /// `ACE-Step-1.5-turbo-dit-4bit` — the phone tier's whole
+    /// 4-bit turbo of Builds 23–28 (≈2.62 GB), replaced by the
+    /// split conditions/decoder halves; and
+    /// `ACE-Step-1.5-planner-1.7B-4bit` — the phone planner of
+    /// Builds ≤28 (≈1.73 GB), replaced by the 0.6B lite planner.
+    /// Without this list the Build 29 catalogue change would
+    /// strand ≈4.35 GB on every phone that ever downloaded the
+    /// old set: `knownFolderNames` is computed from the CURRENT
+    /// catalogues, so a retired name drops out of the known set
+    /// the moment the catalogue moves — the historical list is
+    /// what keeps a retired folder selectable as an orphan (the
+    /// Gemma precedent above, same reasoning).
+    static let historicalACEFolderNames: [String] = [
+        "ACE-Step-1.5-turbo-dit-4bit",
+        "ACE-Step-1.5-planner-1.7B-4bit",
+    ]
+
     /// Every folder name this app has ever written under
     /// Models/: both tiers' ACE-Step catalogues, the current
-    /// Gemma folder, and the historical Gemma folders. Anything
+    /// Gemma folder, the historical Gemma folders, and the
+    /// historical ACE-Step folders (Build 29). Anything
     /// outside this set is not ours to delete.
     static var knownFolderNames: Set<String> {
         var names = Set<String>()
@@ -112,6 +131,7 @@ enum ModelCleanup {
         }
         names.insert(GemmaBundle.current.folderName)
         names.formUnion(historicalGemmaFolderNames)
+        names.formUnion(historicalACEFolderNames)
         return names
     }
 

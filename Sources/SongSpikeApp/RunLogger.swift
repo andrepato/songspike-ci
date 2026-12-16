@@ -35,6 +35,21 @@ struct RunRecord: Codable, Sendable, Identifiable {
     /// these come from the leftover run-inprogress.json.
     var lastStage: String? = nil
     var stagePeakMB: [String: Double]? = nil
+    /// Build 29: the kernel's lifetime peak footprint
+    /// (`ri_lifetime_max_phys_footprint`) at run end — the exact
+    /// high-water mark, where `peakMemoryMB` remains the 250 ms
+    /// sampler's peak (kept distinct: every historical row's
+    /// peak_mem_mb is the sampler's, and the two numbers side by
+    /// side are what show whether the sampler missed the peak
+    /// that killed a run). For a "killed" row this comes from the
+    /// leftover snapshot's last write. Nil for rows recorded by
+    /// Builds ≤28 (and in runs.json files they wrote).
+    var kernelPeakMB: Double? = nil
+    /// Build 29: the MLX allocator's own peak (Memory.snapshot's
+    /// peakMemory, the max over the run's stage-boundary samples)
+    /// — what MLX held at its worst, independent of the process
+    /// footprint. Nil when no engine beat carried a sample.
+    var mlxPeakMB: Double? = nil
 
     var batteryDeltaPercent: Int? {
         guard let before = batteryBeforePercent, let after = batteryAfterPercent else {
@@ -93,10 +108,13 @@ actor RunLogger {
     // Build 5: last_stage + stage_peaks appended at the END (existing
     // on-device runs.csv files keep their Build 1–4 header line; the
     // extra trailing fields on new rows are unambiguous in order).
+    // Build 29: kernel_peak_mb + mlx_peak_mb appended at the END by
+    // the same rule.
     static let csvHeader =
         "run,date,device,os,tier,duration_s,cold_warm,wall_s,peak_mem_mb,"
         + "thermal_before,thermal_after,battery_before_pct,battery_after_pct,"
-        + "battery_delta_pct,outcome,output_file,seed,notes,last_stage,stage_peaks\n"
+        + "battery_delta_pct,outcome,output_file,seed,notes,last_stage,stage_peaks,"
+        + "kernel_peak_mb,mlx_peak_mb\n"
 
     static func csvRow(_ record: RunRecord) -> String {
         let fields: [String] = [
@@ -123,6 +141,8 @@ actor RunLogger {
                 .sorted(by: { $0.key < $1.key })
                 .map { "\($0.key)=\(Int($0.value.rounded()))" }
                 .joined(separator: ";"),
+            record.kernelPeakMB.map { String(format: "%.0f", $0) } ?? "",
+            record.mlxPeakMB.map { String(format: "%.0f", $0) } ?? "",
         ]
         return fields.map(csvEscape).joined(separator: ",") + "\n"
     }

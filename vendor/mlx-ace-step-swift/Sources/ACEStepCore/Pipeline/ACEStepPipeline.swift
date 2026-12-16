@@ -72,9 +72,18 @@ public struct ACEStepBundles: Sendable, Equatable {
     public var planner: URL
     public var textEncoder: URL
     public var vae: URL
-    public init(turbo: URL, planner: URL, textEncoder: URL, vae: URL) {
+    /// Build 29: the phone tier's turbo as two halves that are never
+    /// resident together (conditions ≈1,427 MB, decoder ≈980 MB)
+    /// instead of the single 2,617 MB bundle. Both nil — the default
+    /// for every existing caller — selects the whole-bundle path,
+    /// unchanged. When both are set, `turbo` is not read at all.
+    public var turboConditions: URL? = nil
+    public var turboDecoder: URL? = nil
+    public init(turbo: URL, planner: URL, textEncoder: URL, vae: URL, turboConditions: URL? = nil, turboDecoder: URL? = nil) {
         self.turbo = turbo; self.planner = planner; self.textEncoder = textEncoder; self.vae = vae
+        self.turboConditions = turboConditions; self.turboDecoder = turboDecoder
     }
+    public var isSplitDiT: Bool { turboConditions != nil && turboDecoder != nil }
     public static let turboName = "ACE-Step-1.5-turbo-bf16"
     public static let plannerName = "ACE-Step-1.5-planner-1.7B-bf16"
     public static let plannerInt8Name = "ACE-Step-1.5-planner-1.7B-8bit"
@@ -91,6 +100,12 @@ public struct ACEStepBundles: Sendable, Equatable {
     }
     /// Every file `ACEStepPipeline.init` opens, per bundle — the contract an engine's materialization probes.
     public static let turboFiles = ["model.safetensors", "config.json", "silence_latent.safetensors"]
+    /// Build 29: the split halves' file contracts. The conditions
+    /// half carries the silence latent (its phase reads it; the
+    /// decoder phase of the one-tap path never does), the decoder
+    /// half is weights + config only.
+    public static let turboConditionsFiles = ["model.safetensors", "config.json", "silence_latent.safetensors"]
+    public static let turboDecoderFiles = ["model.safetensors", "config.json"]
     public static let qwen3Files = ["model.safetensors", "config.json", "tokenizer.json"]
     public static let vaeFiles = ["model.safetensors", "config.json"]
 }
@@ -102,6 +117,15 @@ public struct ACEStepBundles: Sendable, Equatable {
 public enum ACEStepMemory {
     public static func setCacheLimit(bytes: Int) { Memory.cacheLimit = bytes }
     public static func clearCache() { Memory.clearCache() }
+    /// Build 29: MLX allocator stats (active / cache / peak bytes)
+    /// for the app's run record — the allocator-side counterpart of
+    /// the footprint sampler, read by the adapter at stage
+    /// boundaries so a death record carries what MLX itself held,
+    /// not only what the 250 ms sampler saw.
+    public static func stats() -> (active: Int, cache: Int, peak: Int) {
+        let s = Memory.snapshot()
+        return (active: s.activeMemory, cache: s.cacheMemory, peak: s.peakMemory)
+    }
 }
 
 /// BUILD 7: synchronous first-MLX-error recorder. The handler MLX
@@ -185,6 +209,12 @@ public final class ACEStepPipeline {
 
     private var _model: ACEStepModel?
     private var _silence: MLXArray?
+    /// Build 29: the split turbo's two halves (phone tier). At most
+    /// one is non-nil at any point of a staged run — see
+    /// `generateDiTStagedSplit`.
+    private var _conditionsPart: ACEStepConditionsModel?
+    private var _conditionsSilence: MLXArray?
+    private var _decoderPart: ACEStepDecoderModel?
     private var _textEncoder: Qwen3LM?
     private var _textTokenizer: BPETokenizer?
     private var _planner: Planner?
@@ -195,6 +225,8 @@ public final class ACEStepPipeline {
     }
     public var model: ACEStepModel { loadOrTrap { try loadModel() } }
     public var silence: MLXArray { loadOrTrap { try loadModel(); return _silence! } }
+    public var conditionsPart: ACEStepConditionsModel { loadOrTrap { try loadConditionsPart() } }
+    public var decoderPart: ACEStepDecoderModel { loadOrTrap { try loadDecoderPart() } }
     public var textEncoder: Qwen3LM { loadOrTrap { try loadTextEncoder() } }
     public var textTokenizer: BPETokenizer { loadOrTrap { try loadTextTokenizer() } }
     public var planner: Planner { loadOrTrap { try loadPlanner() } }
@@ -220,9 +252,20 @@ public final class ACEStepPipeline {
         groupSizeStored = groupSize
         // Cheap existence checks, so a missing bundle still fails at
         // init like Build 4 — just without reading ~9 GB of weights.
+        // Build 29: in split mode the two halves' contracts replace
+        // the whole turbo bundle's (the `turbo` dir is never read).
         let fm = FileManager.default
-        for (dir, files) in [(bundles.turbo, ACEStepBundles.turboFiles), (bundles.planner, ACEStepBundles.qwen3Files),
-                             (bundles.textEncoder, ACEStepBundles.qwen3Files), (bundles.vae, ACEStepBundles.vaeFiles)] {
+        var bundleChecks: [(URL, [String])] = []
+        if bundles.isSplitDiT {
+            bundleChecks.append((bundles.turboConditions!, ACEStepBundles.turboConditionsFiles))
+            bundleChecks.append((bundles.turboDecoder!, ACEStepBundles.turboDecoderFiles))
+        } else {
+            bundleChecks.append((bundles.turbo, ACEStepBundles.turboFiles))
+        }
+        bundleChecks.append((bundles.planner, ACEStepBundles.qwen3Files))
+        bundleChecks.append((bundles.textEncoder, ACEStepBundles.qwen3Files))
+        bundleChecks.append((bundles.vae, ACEStepBundles.vaeFiles))
+        for (dir, files) in bundleChecks {
             for file in files {
                 let path = dir.appendingPathComponent(file).path
                 guard fm.fileExists(atPath: path) else { throw ACEStepError.missingFile(path) }
@@ -238,10 +281,13 @@ public final class ACEStepPipeline {
         // turbo bundle (config.json carries the quantization block)
         // must match the tier's ditBits ask, checked here from
         // config.json alone; the full check on the loaded model runs
-        // in loadModel.
-        let ditConfig = try ConfigIO.load(ACEStepConfig.self, from: bundles.turbo.appendingPathComponent("config.json"))
+        // in loadModel. Build 29: in split mode the contract config
+        // is the DECODER half's (its loader is the one that builds
+        // the QuantizedLinears from it).
+        let ditConfigDir = bundles.isSplitDiT ? bundles.turboDecoder! : bundles.turbo
+        let ditConfig = try ConfigIO.load(ACEStepConfig.self, from: ditConfigDir.appendingPathComponent("config.json"))
         if let q = ditConfig.quantization, let ditBits, ditBits != q.bits {
-            throw ACEStepError.badConfig("DiT bundle \(bundles.turbo.lastPathComponent) is \(q.bits)-bit; \(ditBits)-bit was asked for")
+            throw ACEStepError.badConfig("DiT bundle \(ditConfigDir.lastPathComponent) is \(q.bits)-bit; \(ditBits)-bit was asked for")
         }
     }
 
@@ -262,6 +308,37 @@ public final class ACEStepPipeline {
             m.quantizeDiT(groupSize: groupSizeStored, bits: ditBitsStored); eval(m.parameters())
         }
         _model = m; _silence = s
+        return m
+    }
+    /// Build 29: load the split turbo's CONDITIONSs half (≈1,427 MB:
+    /// encoder + detokenizer + FSQ quantizer + the silence latent).
+    @discardableResult
+    public func loadConditionsPart() throws -> ACEStepConditionsModel {
+        if let _conditionsPart { return _conditionsPart }
+        guard let dir = bundlesStored.turboConditions else {
+            throw ACEStepError.badConfig("split DiT conditions bundle was not configured")
+        }
+        let (m, s) = try ACEStepConditionsModel.load(dir, dtype: dtypeStored)
+        _conditionsPart = m; _conditionsSilence = s
+        return m
+    }
+    /// Build 29: load the split turbo's DECODER half (≈980 MB: the
+    /// DiT + null_condition_emb). The quantisation contract mirrors
+    /// `loadModel`'s exactly (pre-quantised half checked against the
+    /// tier's ask; a bf16 half quantised at load when asked).
+    @discardableResult
+    public func loadDecoderPart() throws -> ACEStepDecoderModel {
+        if let _decoderPart { return _decoderPart }
+        guard let dir = bundlesStored.turboDecoder else {
+            throw ACEStepError.badConfig("split DiT decoder bundle was not configured")
+        }
+        let m = try ACEStepDecoderModel.load(dir, dtype: dtypeStored)
+        if let q = m.config.quantization {
+            if let ditBitsStored, ditBitsStored != q.bits { throw ACEStepError.badConfig("DiT bundle \(dir.lastPathComponent) is \(q.bits)-bit; \(ditBitsStored)-bit was asked for") }
+        } else if let ditBitsStored {
+            m.quantizeDecoder(groupSize: groupSizeStored, bits: ditBitsStored); eval(m.parameters())
+        }
+        _decoderPart = m
         return m
     }
     @discardableResult
@@ -303,6 +380,8 @@ public final class ACEStepPipeline {
     }
 
     public func releaseModel() { _model = nil; _silence = nil; Memory.clearCache() }
+    public func releaseConditionsPart() { _conditionsPart = nil; _conditionsSilence = nil; Memory.clearCache() }
+    public func releaseDecoderPart() { _decoderPart = nil; Memory.clearCache() }
     public func releaseTextEncoder() { _textEncoder = nil; Memory.clearCache() }
     public func releasePlanner() { _planner = nil; Memory.clearCache() }
     public func releaseVAE() { _vae = nil; Memory.clearCache() }
@@ -313,6 +392,7 @@ public final class ACEStepPipeline {
     /// weight buffers into the next one).
     public func releaseAllModels() {
         _model = nil; _silence = nil; _textEncoder = nil; _planner = nil; _vae = nil
+        _conditionsPart = nil; _conditionsSilence = nil; _decoderPart = nil
         Memory.clearCache()
     }
 
@@ -357,6 +437,34 @@ public final class ACEStepPipeline {
                              lyrics: lyricEmbed.asType(d), lyricKeep: MLXArray.ones([1, lyricEmbed.dim(1)], dtype: .int32),
                              references: refs.asType(d), referenceOrder: [0])
     }
+    // MARK: Build 29 split-path pieces (the one-tap flow against the two halves)
+
+    /// `silenceLatent` against the CONDITIONS half's stored latent
+    /// (the decoder half carries no silence file).
+    public func splitSilenceLatent(_ n: Int) -> MLXArray {
+        var s = _conditionsSilence!
+        if n > s.dim(0) { s = tiled(s, repetitions: [(n + s.dim(0) - 1) / s.dim(0), 1]) }
+        return s[..<n].asType(conditionsPart.dtype).expandedDimensions(axis: 0)
+    }
+    /// `conditions`, against the CONDITION half's encoder — same
+    /// inputs, same maths; only the module tree differs.
+    public func conditionsFromParts(textHidden: MLXArray, lyricEmbed: MLXArray, references: MLXArray? = nil) -> (MLXArray, MLXArray) {
+        let part = conditionsPart
+        let refs = references ?? splitSilenceLatent(part.config.timbre_fix_frame)
+        let d = part.dtype
+        return part.encoder(text: textHidden.asType(d), textKeep: MLXArray.ones([1, textHidden.dim(1)], dtype: .int32),
+                            lyrics: lyricEmbed.asType(d), lyricKeep: MLXArray.ones([1, lyricEmbed.dim(1)], dtype: .int32),
+                            references: refs.asType(d), referenceOrder: [0])
+    }
+    /// `context(codes:)`, against the CONDITION half's hints path.
+    public func contextFromParts(codes: [Int], frames: Int) -> MLXArray {
+        let part = conditionsPart
+        var src = part.hints(codes: codes)
+        if src.dim(1) < frames { src = concatenated([src, splitSilenceLatent(frames - src.dim(1))], axis: 1) }
+        src = src[0..., ..<frames, 0...]
+        return concatenated([src, MLXArray.ones([1, frames, src.dim(2)], dtype: src.dtype)], axis: -1)
+    }
+
     /// `context_latents` for `codes`: hints padded with silence to `frames`, ‖ the all-ones chunk mask.
     public func context(codes: [Int], frames: Int) -> MLXArray {
         var src = model.hints(codes: codes)
@@ -396,11 +504,19 @@ public final class ACEStepPipeline {
     /// `get_lyric_timestamp`: the DiT's cross-attention at `t = 1 / steps` on `t·noise + (1 − t)·latents` → LRC.
     public func lyricTimestamps(latents: MLXArray, cache: CrossAttentionCache, context: MLXArray, lyricIDs: [Int], language: String,
                                 duration: Double, steps: Int, noise: MLXArray) -> LyricTimestamps {
+        lyricTimestamps(decoder: model.decoder, dtype: model.dtype, latents: latents, cache: cache, context: context,
+                        lyricIDs: lyricIDs, language: language, duration: duration, steps: steps, noise: noise)
+    }
+    /// Build 29: the implementation, parameterised over the DiT so
+    /// the split path runs it against the DECODER half. The
+    /// whole-bundle entry point above delegates unchanged.
+    public func lyricTimestamps(decoder: AceStepDiTModel, dtype: DType, latents: MLXArray, cache: CrossAttentionCache, context: MLXArray, lyricIDs: [Int], language: String,
+                                duration: Double, steps: Int, noise: MLXArray) -> LyricTimestamps {
         let t = 1.0 / Double(steps)
-        let x = (Float(t) * noise.asType(latents.dtype) + Float(1 - t) * latents).asType(model.dtype)
-        let tArr = MLXArray([Float(t)]).asType(model.dtype)
+        let x = (Float(t) * noise.asType(latents.dtype) + Float(1 - t) * latents).asType(dtype)
+        let tArr = MLXArray([Float(t)]).asType(dtype)
         let wanted = Dictionary(uniqueKeysWithValues: LyricAligner.defaultHeads.map { ($0.layer, $0.heads) })
-        let captured = model.decoder.crossAttentions(x, timestep: tArr, timestepR: tArr, contextLatents: context.asType(model.dtype), cache: cache, layers: wanted)
+        let captured = decoder.crossAttentions(x, timestep: tArr, timestepR: tArr, contextLatents: context.asType(dtype), cache: cache, layers: wanted)
         let header = textTokenizer.encode(Self.lyricHeader(language: language), addSpecialTokens: false)
         let rows = LyricAligner.lyricRows(lyricIDs: lyricIDs, headerLength: header.count)
         let stack = LyricAligner.stack(captured, heads: LyricAligner.defaultHeads, rows: rows)
@@ -454,6 +570,102 @@ public final class ACEStepPipeline {
             releaseAllModels()
             throw error
         }
+    }
+
+    /// Build 29: the DiT stage against the SPLIT turbo (phone tier),
+    /// the one-tap flow only (the caller refuses edits). The
+    /// sequencing is the whole point of the split:
+    ///
+    ///   1. Load the CONDITIONS half (≈1,427 MB); compute `enc` and
+    ///      `ctx` and EVALUATE both — evaluation is what frees them
+    ///      from the half's weights (their graphs reach into the
+    ///      encoder / detokenizer / silence until they are run).
+    ///   2. Release the conditions half (weights + MLX cache).
+    ///   3. Load the DECODER half (≈980 MB); `crossCache(enc)` —
+    ///      the cache cannot be built in phase 1 (it needs the
+    ///      decoder's condition_embedder + cross K/V projections,
+    ///      SPLIT-BUNDLE-READY-2026-12-15) — then solve and LRC
+    ///      exactly as the whole-bundle path does.
+    ///   4. Release the decoder half; the caller decodes with the VAE.
+    ///
+    /// `enc` is tiny ([1, Lenc, 2048] ≈ 4 KB/token) and `ctx` is
+    /// [1, frames, 128] — both survive the release cheaply. Expected
+    /// peaks: conditions ≈1.66–1.78 GB, denoise ≈1.2–1.35 GB,
+    /// against the phone's ≈2.46 GB limit the whole bundle's
+    /// ≈2.85–2.95 GB could never meet.
+    private func generateDiTStagedSplit(hidden: MLXArray, lyric: MLXArray, lyricIDs: [Int], references: MLXArray?,
+                                        codes: [Int], duration: Double?, language: String, request r: ACEStepRequest,
+                                        conditionsStarted t0: Date, timings: inout [String: Double],
+                                        progress: ((String, Int, Int) -> Void)?,
+                                        checkpoint: (() throws -> Void)?,
+                                        errorCheck: (() throws -> Void)?) throws -> (frames: Int, latents: MLXArray, stamps: LyricTimestamps?) {
+        var frames: Int
+        var latents: MLXArray
+        var stamps: LyricTimestamps? = nil
+        // The DiT-stage locals (enc, the cross-attention cache, ctx,
+        // noise) are scoped so they die before the VAE loads — the
+        // Build 7 whole-bundle scoping rule, kept.
+        do {
+            let enc: MLXArray
+            let ctx: MLXArray
+            // The conditions phase in its own scope: the half's
+            // module tree must be fully released — pipeline slot
+            // AND this local — before the decoder half loads, or
+            // ARC keeps its ≈1,427 MB resident through the denoise
+            // and the split buys nothing.
+            do {
+                // The caller emitted the "load-dit" beat for this load.
+                let part = try loadConditionsPart()
+                try errorCheck?()
+                let (e, _) = conditionsFromParts(textHidden: hidden, lyricEmbed: lyric, references: references)
+                frames = max(128, codes.count * part.config.pool_window_size)
+                let c = contextFromParts(codes: codes, frames: frames)
+                // Evaluate BEFORE the release: enc/ctx must be plain
+                // data, not lazy graphs over the half's weights.
+                eval(e, c)
+                try errorCheck?()
+                timings["conditions"] = Date().timeIntervalSince(t0)
+                enc = e; ctx = c
+                releaseConditionsPart()
+            }
+            // The local `part` died with the block above; clear the
+            // cache again so its freed buffers leave now, not at the
+            // decoder's first allocation.
+            Memory.clearCache()
+            progress?("load-decoder", 0, 1)
+            let decoderPart = try loadDecoderPart()
+            try errorCheck?()
+            let cache = decoderPart.decoder.crossCache(enc)
+            eval(cache.layers.flatMap { [$0.0, $0.1] })
+            try errorCheck?()
+
+            // ---- the solve (the whole-bundle path's, verbatim) ----
+            let t1 = Date()
+            try checkpoint?()
+            let noise = DiffusionSampler.noise(seed: r.seed, frames: frames, channels: decoderPart.config.audio_acoustic_hidden_dim)
+            latents = try DiffusionSampler.solve(decoder: decoderPart.decoder, cache: cache, context: ctx, noise: noise, settings: r.sampler,
+                                                 repaint: nil, cover: nil) { done, total in
+                try checkpoint?()
+                progress?("denoise", done, total)
+            }
+            timings["diffusion"] = Date().timeIntervalSince(t1)
+            try errorCheck?()
+            guard !isNaN(latents).any().item(Bool.self) else { throw ACEStepError.generation("the diffusion produced NaN latents") }
+
+            // ---- LRC (against the decoder half) ----
+            if r.timestamps {
+                let t = Date()
+                try checkpoint?()
+                let total = duration ?? Double(frames) / 25
+                stamps = lyricTimestamps(decoder: decoderPart.decoder, dtype: decoderPart.dtype, latents: latents, cache: cache, context: ctx,
+                                         lyricIDs: lyricIDs, language: language, duration: total,
+                                         steps: r.sampler.steps, noise: MLXRandom.normal(latents.shape, key: MLXRandom.key(r.lrcSeed)))
+                timings["lrc"] = Date().timeIntervalSince(t)
+            }
+        } // end split DiT scope (enc / cache / ctx / noise die here)
+        progress?("dit-done", 1, 1)
+        releaseDecoderPart()
+        return (frames, latents, stamps)
     }
 
     private func generateStaged(_ r: ACEStepRequest, progress: ((String, Int, Int) -> Void)? = nil, checkpoint: (() throws -> Void)? = nil, errorCheck: (() throws -> Void)? = nil) throws -> ACEStepSong {
@@ -578,11 +790,28 @@ public final class ACEStepPipeline {
         try errorCheck?()
         releaseTextEncoder()
         progress?("load-dit", 0, 1)
-        _ = try loadModel()
-        try errorCheck?()
         var frames: Int
         var latents: MLXArray
         var stamps: LyricTimestamps? = nil
+        if bundlesStored.isSplitDiT {
+            // Build 29: the split DiT (phone tier) — the conditions
+            // and decoder halves sequenced so they are never
+            // resident together (see generateDiTStagedSplit).
+            // One-tap only: the cover/repaint branches below need
+            // the tokenizer's attention pooler, which the phone
+            // catalogue does not carry — refuse them here, before
+            // any half loads, rather than dying mid-stage.
+            guard geometry == nil else {
+                throw ACEStepError.invalidInput("the split DiT bundles serve text-to-music only; cover/repaint stay on the whole bundle")
+            }
+            (frames, latents, stamps) = try generateDiTStagedSplit(
+                hidden: hidden, lyric: lyric, lyricIDs: lyricIDs, references: references,
+                codes: codes, duration: duration, language: language, request: r,
+                conditionsStarted: t0, timings: &timings,
+                progress: progress, checkpoint: checkpoint, errorCheck: errorCheck)
+        } else {
+        _ = try loadModel()
+        try errorCheck?()
         // BUILD 7: the DiT-stage locals (enc, the cross-attention
         // cache ≈0.23 GB, ctx, noise) are scoped to this block so
         // they die BEFORE the VAE loads, instead of adding ~0.25 GB
@@ -659,6 +888,7 @@ public final class ACEStepPipeline {
         // the VAE loads is the single biggest peak cut — Build 4
         // decoded with every model still resident.
         releaseModel()
+        } // end whole-bundle DiT path (the split path ran above)
 
         // ---- the VAE, the splice, the finish ----
         let t2 = Date()

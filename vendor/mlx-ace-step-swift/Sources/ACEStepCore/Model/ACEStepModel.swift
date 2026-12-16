@@ -74,3 +74,114 @@ public final class ACEStepModel: Module {
         return (m, silence)       // [15000, 64] fp32
     }
 }
+
+// MARK: - Build 29: the split turbo bundle (phone tier)
+//
+// The 4-bit turbo bundle split in two (offline, `split_bundle.py`;
+// every tensor byte-identical to the whole bundle's). The whole
+// bundle is 2,617 MB and `WeightIO.load` evaluates all of it, so it
+// was fully resident at the DiT load — ≈2.85–2.95 GB with baseline
+// against the 4 GB iPhone's ≈2,462 MB limit (REVIEW-SYNTHESIS
+// 2026-12-13, Cause 1). The two part models below are the two
+// halves' module trees, shaped so each half's file satisfies
+// `WeightIO.apply`'s 0-missing / 0-unused contract EXACTLY, the
+// same machinery as the whole model:
+//
+//   conditions (≈1,427 MB): encoder + detokenizer + the FSQ
+//     quantizer — everything the one-tap conditions phase reads.
+//     The tokenizer's attention pooler + acoustic projection
+//     (≈210 MB, cover/edit only) are not in the file and not in
+//     this tree.
+//   decoder (≈980 MB): the DiT + null_condition_emb (a
+//     key-contract parameter the turbo forward never reads).
+//
+// The pipeline loads conditions → evaluates `enc`/`ctx` → releases
+// → loads decoder → denoises: the halves are never resident
+// together. Cover/repaint keep using the whole bundle (the iPad
+// tier); the split path refuses them (see ACEStepPipeline).
+
+/// The FSQ quantizer alone under the `tokenizer` key — the only
+/// tokenizer piece the one-tap hints path reads
+/// (`tokenizer.quantizer.output(fromIndices:)`).
+public final class ACEStepQuantizerOnlyTokenizer: Module {
+    @ModuleInfo(key: "quantizer") public var quantizer: ResidualFSQ
+    init(_ c: ACEStepConfig) {
+        _quantizer.wrappedValue = ResidualFSQ(c)
+    }
+}
+
+/// The CONDITIONS half of the split bundle, with the silence latent
+/// beside it (the decoder half carries no silence file: the
+/// one-tap decoder phase never reads it).
+public final class ACEStepConditionsModel: Module {
+    public let config: ACEStepConfig
+    @ModuleInfo(key: "encoder") public var encoder: AceStepConditionEncoder
+    @ModuleInfo(key: "detokenizer") public var detokenizer: AudioTokenDetokenizer
+    @ModuleInfo(key: "tokenizer") public var tokenizer: ACEStepQuantizerOnlyTokenizer
+
+    public init(_ c: ACEStepConfig) {
+        config = c
+        _encoder.wrappedValue = AceStepConditionEncoder(c)
+        _detokenizer.wrappedValue = AudioTokenDetokenizer(c)
+        _tokenizer.wrappedValue = ACEStepQuantizerOnlyTokenizer(c)
+    }
+    public var dtype: DType { encoder.textProjector.weight.dtype }
+
+    /// `ACEStepModel.hints`, against this half's modules.
+    public func hints(codes: [Int]) -> MLXArray {
+        let ids = MLXArray(codes.map { Int32($0) }).reshaped(1, -1)
+        return detokenizer(tokenizer.quantizer.output(fromIndices: ids, dtype: dtype))
+    }
+
+    /// Loads the conditions half (model.safetensors + config.json +
+    /// silence_latent.safetensors), mirroring `ACEStepModel.load`
+    /// minus the decoder quantisation (this half has no quantized
+    /// Linears — its tensors are the bundle's bf16 passthrough).
+    public static func load(_ dir: URL, dtype: DType?) throws -> (ACEStepConditionsModel, MLXArray) {
+        let c = try ConfigIO.load(ACEStepConfig.self, from: dir.appendingPathComponent("config.json"))
+        let m = ACEStepConditionsModel(c)
+        let arrays = try WeightIO.load(dir.appendingPathComponent("model.safetensors"), dtype: dtype)
+        try WeightIO.apply(arrays, to: m, component: dir.lastPathComponent)
+        let sil = try WeightIO.load(dir.appendingPathComponent("silence_latent.safetensors"), dtype: nil)
+        guard let silence = sil["silence_latent"] else { throw ACEStepError.badConfig("silence_latent.safetensors has no 'silence_latent'") }
+        return (m, silence)       // [15000, 64] fp32
+    }
+}
+
+/// The DECODER half of the split bundle: the DiT itself plus the
+/// top-level `null_condition_emb` parameter, so this half's key
+/// contract is exact too.
+public final class ACEStepDecoderModel: Module {
+    public let config: ACEStepConfig
+    @ModuleInfo(key: "decoder") public var decoder: AceStepDiTModel
+    @ParameterInfo(key: "null_condition_emb") public var nullConditionEmb: MLXArray
+
+    public init(_ c: ACEStepConfig) {
+        config = c
+        _decoder.wrappedValue = AceStepDiTModel(c)
+        _nullConditionEmb.wrappedValue = MLXArray.zeros([1, 1, c.hidden_size])
+    }
+    public var dtype: DType { decoder.conditionEmbedder.weight.dtype }
+
+    /// `ACEStepModel.quantizeDiT`'s predicate, rooted at this tree
+    /// (the flattened paths are the same `decoder.layers.*`).
+    public func quantizeDecoder(groupSize: Int, bits: Int) {
+        quantize(model: self, groupSize: groupSize, bits: bits) { path, m in m is Linear && path.hasPrefix("decoder.layers.") }
+    }
+
+    /// Loads the decoder half (model.safetensors + config.json),
+    /// mirroring `ACEStepModel.load`: a pre-quantised half has its
+    /// decoder Linears replaced by `QuantizedLinear`s FIRST, from
+    /// the config's quantization block.
+    public static func load(_ dir: URL, dtype: DType?) throws -> ACEStepDecoderModel {
+        let c = try ConfigIO.load(ACEStepConfig.self, from: dir.appendingPathComponent("config.json"))
+        let m = ACEStepDecoderModel(c)
+        if let q = c.quantization {
+            guard q.mode == nil || q.mode == "affine" else { throw ACEStepError.badConfig("quantization mode \(q.mode!) is not handled (affine only)") }
+            m.quantizeDecoder(groupSize: q.group_size, bits: q.bits)
+        }
+        let arrays = try WeightIO.load(dir.appendingPathComponent("model.safetensors"), dtype: dtype)
+        try WeightIO.apply(arrays, to: m, component: dir.lastPathComponent)
+        return m
+    }
+}

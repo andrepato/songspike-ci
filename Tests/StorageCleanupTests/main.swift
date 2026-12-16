@@ -31,8 +31,11 @@ func expect(_ condition: Bool, _ label: String) {
 
 let turboBF16 = "ACE-Step-1.5-turbo-bf16"
 let turbo4bit = "ACE-Step-1.5-turbo-dit-4bit"
+let turboConditions = "ACE-Step-1.5-turbo-dit-4bit-conditions"
+let turboDecoder = "ACE-Step-1.5-turbo-dit-4bit-decoder"
 let planner4 = "ACE-Step-1.5-planner-1.7B-4bit"
 let planner8 = "ACE-Step-1.5-planner-1.7B-8bit"
+let plannerLite = "ACE-Step-1.5-planner-0.6B-bf16"
 let textEncoder = "ACE-Step-1.5-text-encoder-bf16"
 let vae = "ACE-Step-1.5-vae-fp32"
 let gemma1B = "gemma-3-1b-it-4bit"
@@ -40,38 +43,49 @@ let gemma270M = "gemma-3-270m-it-4bit"
 let gemma4B = "gemma-3-text-4b-it-4bit"
 
 // The known set is exactly the folders the app has ever used:
-// both tiers' catalogues + the three Gemma generations.
+// both tiers' catalogues + the three Gemma generations + the
+// Build 29 historical ACE folders (the retired whole 4-bit
+// bundle and 1.7B-4bit planner stay known via the historical
+// list even though no current catalogue names them).
 expect(ModelCleanup.knownFolderNames == [
-    turboBF16, turbo4bit, planner4, planner8, textEncoder, vae,
+    turboBF16, turbo4bit, turboConditions, turboDecoder,
+    planner4, planner8, plannerLite, textEncoder, vae,
     gemma1B, gemma270M, gemma4B,
-], "known set == both catalogues + current/historical Gemma")
+], "known set == both catalogues + current/historical Gemma + historical ACE")
 
-// A fully-loaded phone (int4): both turbos, both planners, the
+// A fully-loaded phone (int4) after the Build 29 transition:
+// both turbos + the split halves, all three planners, the
 // retired Gemmas, plus things that are not ours.
 let phoneDisk = [
-    turboBF16, turbo4bit, planner4, planner8, textEncoder, vae,
+    turboBF16, turbo4bit, turboConditions, turboDecoder,
+    planner4, planner8, plannerLite, textEncoder, vae,
     gemma1B, gemma270M, gemma4B,
     "SomeOtherAppFolder", "random-downloads",
 ]
 let phoneOrphans = ModelCleanup.orphanFolderNames(
     existing: phoneDisk, tier: .int4, protected: [])
-expect(phoneOrphans == [turboBF16, planner8, gemma270M, gemma4B].sorted(),
-       "int4: bf16 turbo + 8bit planner + retired Gemmas are orphans")
-expect(!phoneOrphans.contains(turbo4bit) && !phoneOrphans.contains(planner4)
+// Build 29: the retired whole 4-bit bundle and the 1.7B-4bit
+// planner are NOW orphans on the phone too (kept through
+// Build 28, reclaimed by the historical list) — ≈4.35 GB back.
+expect(phoneOrphans == [turboBF16, turbo4bit, planner4, planner8, gemma270M, gemma4B].sorted(),
+       "int4: bf16 turbo + retired whole 4-bit bundle + both 1.7B planners + retired Gemmas are orphans")
+expect(!phoneOrphans.contains(turboConditions) && !phoneOrphans.contains(turboDecoder)
+        && !phoneOrphans.contains(plannerLite)
         && !phoneOrphans.contains(textEncoder) && !phoneOrphans.contains(vae)
         && !phoneOrphans.contains(gemma1B),
-       "int4: the whole int4 catalogue + current Gemma are kept")
+       "int4: the whole Build 29 int4 catalogue + current Gemma are kept")
 expect(!phoneOrphans.contains("SomeOtherAppFolder")
         && !phoneOrphans.contains("random-downloads"),
        "unknown/unrelated folders are never selected")
 
 // The same disk on an iPad (int8): the bf16 turbo and the 8bit
-// planner are ITS catalogue — kept; the 4-bit DiT bundle and
-// the 4bit planner become the orphans.
+// planner are ITS catalogue — kept; everything phone-side
+// (whole 4-bit bundle, split halves, 4bit + lite planners)
+// becomes the orphans.
 let ipadOrphans = ModelCleanup.orphanFolderNames(
     existing: phoneDisk, tier: .int8, protected: [])
-expect(ipadOrphans == [turbo4bit, planner4, gemma270M, gemma4B].sorted(),
-       "int8: 4-bit turbo + 4bit planner + retired Gemmas are orphans")
+expect(ipadOrphans == [turbo4bit, turboConditions, turboDecoder, planner4, plannerLite, gemma270M, gemma4B].sorted(),
+       "int8: 4-bit turbo + split halves + 4bit/lite planners + retired Gemmas are orphans")
 expect(!ipadOrphans.contains(turboBF16) && !ipadOrphans.contains(planner8),
        "int8: bf16 turbo + 8bit planner are kept")
 
@@ -88,9 +102,9 @@ expect(!protectedOrphans.contains(turboBF16)
 expect(ModelCleanup.orphanFolderNames(existing: [], tier: .int4, protected: []).isEmpty,
        "empty disk selects nothing")
 expect(ModelCleanup.orphanFolderNames(
-        existing: [turbo4bit, planner4, textEncoder, vae, gemma1B],
+        existing: [turboConditions, turboDecoder, plannerLite, textEncoder, vae, gemma1B],
         tier: .int4, protected: []).isEmpty,
-       "a device holding only its catalogue selects nothing")
+       "a device holding only its (Build 29) catalogue selects nothing")
 
 // MARK: - Disk behaviour (scratch Models tree)
 
@@ -114,11 +128,11 @@ try! Data(count: 10).write(to: modelsDir.appendingPathComponent("gemma-download-
 let record = ModelCleanup.performCleanup(
     tier: .int4, protected: [], modelsDirectory: modelsDir)
 expect(record != nil, "cleanup over a loaded phone disk removes something")
-expect(record?.removed.map(\.name) == [turboBF16, planner8, gemma270M, gemma4B].sorted(),
+expect(record?.removed.map(\.name) == [turboBF16, turbo4bit, planner4, planner8, gemma270M, gemma4B].sorted(),
        "cleanup removed exactly the int4 orphans")
-expect(record?.totalBytes == 4_000, "record totals the removed bytes")
+expect(record?.totalBytes == 6_000, "record totals the removed bytes")
 expect(record?.tier == "int4", "record names the tier it cleaned for")
-for kept in [turbo4bit, planner4, textEncoder, vae, gemma1B,
+for kept in [turboConditions, turboDecoder, plannerLite, textEncoder, vae, gemma1B,
              "SomeOtherAppFolder", "random-downloads"] {
     expect(fm.fileExists(atPath: modelsDir.appendingPathComponent(kept).path),
            "cleanup kept \(kept)")
@@ -152,9 +166,9 @@ if let record {
 // Storage summary: catalogue rows carry real on-disk sizes and
 // the total counts everything under Models/.
 let summary = ModelStorageSummary.measure(tier: .int4, modelsDirectory: modelsDir)
-expect(summary.entries.count == 5, "summary lists 4 bundles + the writing model")
-expect(summary.entries.first { $0.folderName == turbo4bit }?.bytes == 1_000,
-       "summary measures the kept turbo's bytes")
+expect(summary.entries.count == 6, "summary lists 5 bundles + the writing model")
+expect(summary.entries.first { $0.folderName == turboConditions }?.bytes == 1_000,
+       "summary measures the kept conditions half's bytes")
 expect(summary.entries.first { $0.folderName == gemma1B }?.present == true,
        "summary marks the writing model present")
 expect(summary.totalBytes > 5_000,

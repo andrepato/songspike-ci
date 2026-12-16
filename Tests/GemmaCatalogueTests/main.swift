@@ -71,6 +71,27 @@ check(GemmaBundle.totalBytes == 771_860_282,
 check(!GemmaBundle.files.contains(where: { $0.name == "chat_template.jinja" }),
       "catalogue: no 270M-only file (chat_template.jinja) in the active list")
 
+// Build 28: the settled-claim trust check behind the writing-model
+// Download fix. The state file is shared across catalogue
+// generations and Build 9's 4B catalogue used these same eight
+// names — a claim is trustworthy only at the CURRENT pinned size
+// in the CURRENT folder. The 4B weights (2,560,876,251 B, from
+// Build 9's catalogue) must NOT settle the 1B weights; a missing
+// file must not settle anything; the genuinely identical
+// tokenizer.json (same size + hash in both catalogues) must.
+let weightsSpec = GemmaBundle.files.first(where: { $0.name == "model.safetensors" })!
+check(!GemmaBundle.settledEntryIsTrustworthy(diskSize: 2_560_876_251, file: weightsSpec),
+      "trust: the 4B weights' size does not settle the 1B weights (the iPad stale-state case)")
+check(!GemmaBundle.settledEntryIsTrustworthy(diskSize: nil, file: weightsSpec),
+      "trust: a missing file settles nothing")
+check(GemmaBundle.settledEntryIsTrustworthy(diskSize: 732_577_304, file: weightsSpec),
+      "trust: the 1B weights at their pinned size are trustworthy")
+let tokenizerSpec = GemmaBundle.files.first(where: { $0.name == "tokenizer.json" })!
+check(GemmaBundle.settledEntryIsTrustworthy(diskSize: 33_384_568, file: tokenizerSpec),
+      "trust: tokenizer.json (identical across catalogues) is trustworthy at its size")
+check(!GemmaBundle.settledEntryIsTrustworthy(diskSize: 928, file: GemmaBundle.files.first(where: { $0.name == "config.json" })!),
+      "trust: the 4B config's size (928) does not settle the 1B config (1,098)")
+
 if failures > 0 {
     print("GemmaCatalogueTests: \(failures) FAIL")
     exit(1)

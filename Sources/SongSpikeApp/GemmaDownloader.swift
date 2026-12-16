@@ -201,13 +201,69 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // right size but whose state was lost (e.g. state file
         // removed) still needs its hash before it counts — it is
         // re-validated by the next start(), never trusted on size.
-        if state.files.count != GemmaBundle.files.count {
-            state.files = GemmaBundle.files.map { file in
-                state.files.first(where: { $0.name == file.name })
-                    ?? GemmaFileState(name: file.name)
-            }
-        }
+        reconcileStateWithCatalogue()
         capturePreviousDownloadDeath()
+    }
+
+    /// Build 28: reconcile the persisted per-file state with the
+    /// CURRENT catalogue and the disk, before anything trusts it.
+    ///
+    /// The defect this fixes (André, 2026-12-16: "download writing
+    /// model button doesn't work", on his iPad): the state file is
+    /// shared across catalogue generations by design, and Build 9's
+    /// 4B catalogue had exactly the same eight file names as the
+    /// current 1B catalogue. His iPad completed the 4B download in
+    /// the Build 9 era, so its state file claims every file
+    /// completed + hash-verified; Build 25's cleanup then removed
+    /// the 4B FOLDER as an orphan (cleanup removes directories
+    /// only — the state file stays). Through Build 27 the only
+    /// reconciliation was a file-COUNT check (8 == 8: no-op), and
+    /// `start()` trusted `allSettledLocked()` — the stale flags —
+    /// so every Download tap took the settled early-return, wrote
+    /// a `.complete` marker into the empty 1B folder and emitted
+    /// `.complete`, while `GemmaBundle.isDownloaded` (the disk
+    /// truth: marker + weights at the pinned size) stayed false.
+    /// The button therefore never left the screen, no download
+    /// ever started, and no error was ever shown — a silent
+    /// no-op loop.
+    ///
+    /// The reconciliation: the state is rebuilt from the current
+    /// catalogue (stale names dropped, missing names added — the
+    /// old count check's job), and every entry claiming
+    /// completed/hashVerified must prove it against the disk —
+    /// the file present in the CURRENT folder at the CURRENT
+    /// pinned size (`GemmaBundle.settledEntryIsTrustworthy`).
+    /// An entry that cannot prove it is reset to untouched
+    /// (its resume data, bound to the old catalogue's URLs, is
+    /// discarded with it), so the next start() downloads the
+    /// writing model for real. Entries not claiming completion
+    /// are left exactly as they are — a live partial download's
+    /// bookkeeping is untouched.
+    private func reconcileStateWithCatalogue() {
+        var changed = false
+        var reconciled: [GemmaFileState] = []
+        for spec in GemmaBundle.files {
+            var entry = state.files.first(where: { $0.name == spec.name })
+                ?? GemmaFileState(name: spec.name)
+            if entry.completed || entry.hashVerified {
+                let url = GemmaBundle.directory.appendingPathComponent(spec.name)
+                let diskSize = (try? FileManager.default
+                    .attributesOfItem(atPath: url.path))?[.size] as? Int64
+                if !GemmaBundle.settledEntryIsTrustworthy(diskSize: diskSize, file: spec) {
+                    entry.completed = false
+                    entry.hashVerified = false
+                    entry.landedPendingValidation = false
+                    entry.resumeData = nil
+                    entry.bytesDownloaded = 0
+                    changed = true
+                }
+            }
+            reconciled.append(entry)
+        }
+        if changed || reconciled.map(\.name) != state.files.map(\.name) {
+            state.files = reconciled
+            if changed { persistLocked() }
+        }
     }
 
     /// Download-death evidence (Build 10): the persisted
@@ -335,7 +391,17 @@ final class GemmaDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         // hash-verified (e.g. state lost) are validated in place by
         // the run instead of re-downloaded.
         adoptOnDiskFilesLocked()
-        guard !allSettledLocked() else {
+        // Build 28: the settled early-return requires the DISK
+        // truth (`GemmaBundle.isDownloaded`) as well as the state
+        // flags — a state file alone never ends a tap again (the
+        // stale-state no-op loop `reconcileStateWithCatalogue`
+        // exists to prevent; this is the second lock on the same
+        // door, Build 24's disk-truth recheck applied here). A
+        // genuinely settled state whose marker was lost falls
+        // through into a run whose advance() finds nothing to
+        // fetch and finishes successfully, rewriting the marker —
+        // validated in place, never re-downloaded.
+        guard !(allSettledLocked() && GemmaBundle.isDownloaded) else {
             state.wasActive = false
             persistLocked()
             lock.unlock()

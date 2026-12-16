@@ -159,6 +159,34 @@ enum GemmaBundle {
         source.fileURL(repoID: repoID, revision: revision, file: file.name)
     }
 
+    /// Build 28: whether a persisted download-state entry's
+    /// "completed + hash-verified" claim may be trusted for THIS
+    /// catalogue. The state file (`stateFileName`) is shared
+    /// across catalogue generations BY DESIGN (see Spec above),
+    /// and Build 9's 4B catalogue had exactly these eight file
+    /// NAMES with different sizes/hashes — so a state file
+    /// completed under the 4B catalogue names every current file
+    /// "complete" although the current folder is empty. A claim
+    /// is trustworthy only when the file is on disk in the
+    /// CURRENT folder at the CURRENT pinned size. (Files that
+    /// are genuinely identical across catalogues — the tokenizer
+    /// files share size AND hash — pass this check and are
+    /// correctly trusted; the weights, config and index differ
+    /// in size and fail it.) The downloader reconciles its
+    /// persisted state through this check at init and never
+    /// treats state alone as settled (GemmaDownloader.start
+    /// also requires `isDownloaded` — the disk truth — before
+    /// its settled early-return; the Build 24 stale-plan lesson,
+    /// Gemma edition: André's iPad carried a completed 4B state
+    /// file into Build 27, the 4B folder itself was reclaimed by
+    /// Build 25's cleanup, and every tap on the writing model's
+    /// Download button then no-opped against the stale state
+    /// with no error — "download writing model button doesn't
+    /// work", 2026-12-16.)
+    static func settledEntryIsTrustworthy(diskSize: Int64?, file: File) -> Bool {
+        diskSize == file.size
+    }
+
     /// Downloaded = marker present AND the weights file is on disk
     /// at its verified size (the marker is only ever written after
     /// every hash has passed; the size re-check is belt and braces).

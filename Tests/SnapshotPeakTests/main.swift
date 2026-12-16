@@ -28,7 +28,7 @@ enum MemorySampler {
     static func availableBytes() -> UInt64 { 1_962_000_000 }
     static func megabytes(_ bytes: UInt64) -> Double { Double(bytes) / 1_000_000 }
     /// Build 29 stand-in: the kernel peak the recorder persists at
-    /// every write (the real one reads rusage_info_v4).
+    /// every write (the real one reads getrusage's ru_maxrss).
     static func kernelPeakFootprintBytes() -> UInt64? { 2_440_000_000 }
 }
 

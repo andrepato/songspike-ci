@@ -4029,7 +4029,9 @@ verified live; bf16, no quantization block → plannerBits nil).
 int8 catalogue unchanged. ModelCleanup historical list reclaims
 the retired whole bundle + 1.7B-4bit planner (≈4.35 GB).
 
-**Instrumentation:** kernel lifetime peak (rusage_info_v4) in
+**Instrumentation:** kernel lifetime peak (getrusage ru_maxrss;
+proc_pid_rusage has no Swift module — CI caught it as the
+build's only error, everything else type-checked) in
 every snapshot write + run record (kernel_peak_mb, mlx_peak_mb
 CSV columns appended); MLX stats on every engine progress beat;
 fresh sample at each stage change for closing-stage

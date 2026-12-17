@@ -26,7 +26,7 @@ from asc_spike import req  # noqa: E402  (provides req(method, path, body))
 
 APP_ID = "6835599455"
 VERSION = "1.0.0"
-BUILD = "26"
+BUILD = "29"
 TESTER_EMAIL = "andre.pato@gmail.com"
 TESTER_FIRST = "André"
 TESTER_LAST = "Oliveira"

@@ -71,21 +71,20 @@ enum ModelBundles {
             // 1,325,804,056 B, config.json carries NO quantization
             // block — bf16, loaded as gated).
             return "a79448e90aac930467b2626d694f18d7eef73d64"
-        case "andrepato/ACE-Step-1.5-turbo-dit-4bit-conditions",
-             "andrepato/ACE-Step-1.5-turbo-dit-4bit-decoder":
-            // BUILD 29 — PENDING UPLOAD, DO NOT SHIP ON THIS PIN.
-            // The split halves are built and verified locally
-            // (dit-4bit/split/: conditions model.safetensors
-            // 1,426,833,681 B sha256 d1066ad8…, decoder 980,483,999 B
-            // sha256 60ddcde9…) but NOT yet on Hugging Face: no HF
-            // write credential exists on this VM (André's token was
-            // used transiently for Build 23 and deliberately not
-            // stored). Upload with dit-4bit/upload_split.py, then pin
-            // the two returned commit SHAs here. Until then these
-            // repos resolve to "main", which does not exist — a
-            // Build 29 with this comment still in place must not be
-            // uploaded to TestFlight.
-            return "main"
+        case "andrepato/ACE-Step-1.5-turbo-dit-4bit-conditions":
+            // Build 29: the conditions half of the split 4-bit DiT,
+            // uploaded 2026-12-17 via the custom.huggingface
+            // connector; blobs verified live against the staged
+            // bundle at this revision (model.safetensors
+            // 1,426,833,681 B, sha256 d1066ad8…a622fd).
+            return "31d2bb44442cf00a43563143280852c7b97c3187"
+        case "andrepato/ACE-Step-1.5-turbo-dit-4bit-decoder":
+            // Build 29: the decoder half of the split 4-bit DiT,
+            // uploaded 2026-12-17 via the custom.huggingface
+            // connector; blobs verified live against the staged
+            // bundle at this revision (model.safetensors
+            // 980,483,999 B, sha256 60ddcde9…56b90).
+            return "40f06a1082447e0aaebb851c5548e1f71ff233b8"
         case "mlx-community/ACE-Step-1.5-text-encoder-bf16":
             return "e765a284adc856556bc66b4f58cbec11ef088e3d"
         case "mlx-community/ACE-Step-1.5-vae-fp32":

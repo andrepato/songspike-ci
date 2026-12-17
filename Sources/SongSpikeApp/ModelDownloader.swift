@@ -2269,16 +2269,24 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private func recoverFromPlanGap(tier: PlannerTier) {
         Task {
             await self.refreshPlanAndValidate(tier: tier)
-            self.lock.lock()
-            let stillGapped = self.running && self.currentTier == tier
-                && self.nextIncompleteLocked(tier: tier) == nil
-                && !self.hasPendingValidationLocked(tier: tier)
-                && !self.planIsCompleteLocked(tier: tier)
-            self.lock.unlock()
-            if stillGapped {
+            if self.planGapPersists(tier: tier) {
                 self.finishRun(with: .failure(ModelDownloaderError.planOutOfDate))
             }
         }
+    }
+
+    /// Synchronous locked accessor (NSLock is unavailable in
+    /// async contexts — the Build 7 lesson): after a plan-gap
+    /// recovery refresh, is the run STILL in the gap — active for
+    /// this tier, no next file, no hash outstanding, and the plan
+    /// still not covering the catalogue?
+    private func planGapPersists(tier: PlannerTier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running && currentTier == tier
+            && nextIncompleteLocked(tier: tier) == nil
+            && !hasPendingValidationLocked(tier: tier)
+            && !planIsCompleteLocked(tier: tier)
     }
 
     private func beginFile(session: URLSession, tier: PlannerTier, repo: BundleRepo, file: FileDownloadState) {

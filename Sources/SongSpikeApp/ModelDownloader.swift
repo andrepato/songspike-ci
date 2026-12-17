@@ -20,6 +20,12 @@ enum ModelDownloaderError: Error, CustomStringConvertible {
     /// validation — safetensors header check or SHA-256 mismatch —
     /// and was discarded (Build 4).
     case corruptFile(file: String)
+    /// A run found no file it could begin while its plan did not
+    /// cover the catalogue, and the plan refresh could not close
+    /// the gap (Build 30). The run ends in this named state instead
+    /// of idling in "downloading" forever — the Build 29 wedge,
+    /// where a repair run's plan named only retired repos.
+    case planOutOfDate
 
     var description: String {
         switch self {
@@ -39,130 +45,18 @@ enum ModelDownloaderError: Error, CustomStringConvertible {
         case .corruptFile(let file):
             return "The copy of \(file) failed its integrity check and was discarded. "
                 + "Tap Resume to download it again."
+        case .planOutOfDate:
+            return "The model list changed and couldn't be refreshed. "
+                + "Check the connection and tap Download to update it."
         }
     }
 }
 
-// MARK: - Persistent download state
-
-/// On-disk record of tier downloads, kept in Application Support next to
-/// the bundles (`Models/download-state.json`) so a download survives
-/// the app being backgrounded, terminated or relaunched. Written when
-/// the plan is built, as files complete, and whenever resume data is
-/// captured. The per-repo `.complete` markers keep their Build 1
-/// meaning and are written from this state.
-///
-/// Build 3 keeps this format byte-compatible with Build 2 — André's
-/// on-device state (turbo repo complete, planner part-done) is read
-/// as-is, nothing already downloaded is fetched again. Build 4 adds
-/// per-file integrity fields (expected SHA-256, hash-verified flag,
-/// validation failure count) via a manual decoder that defaults
-/// missing keys, so Build 2/3 state still loads unchanged.
-struct DownloadStateFile: Codable, Sendable {
-    /// Tier of the most recently started download — the one `restore()`
-    /// auto-resumes on launch.
-    var activeTier: String?
-    var tiers: [String: TierDownloadState] = [:]
-}
-
-struct TierDownloadState: Codable, Sendable {
-    var repos: [RepoDownloadState] = []
-}
-
-struct RepoDownloadState: Codable, Sendable {
-    var repoID: String
-    var files: [FileDownloadState] = []
-}
-
-struct FileDownloadState: Codable, Sendable {
-    var name: String
-    /// Real byte size from the HF blobs API; -1 while unknown.
-    var size: Int64 = -1
-    var completed: Bool = false
-    var bytesDownloaded: Int64 = 0
-    /// Resume data captured when the file's task was cancelled or
-    /// failed (base64 in the JSON via Data's default Codable). A file
-    /// with resume data resumes mid-file; without it, it restarts.
-    var resumeData: Data?
-    /// Build 10: the download source (DownloadSource rawValue) of
-    /// the most recent task created for this file. Resume data is
-    /// bound to its source's URL, so on a source switch the stale
-    /// data is discarded and the file restarts from the current
-    /// source (`SourceRacer.canUseResume`). Nil = pre-Build 10
-    /// state, whose tasks only ever came from huggingface.co.
-    var downloadSource: String? = nil
-    /// Build 8: the file has landed on disk and passed the size and
-    /// structural (safetensors header) checks, but its SHA-256 has
-    /// NOT been verified yet. The completion path defers the hash so
-    /// creating the NEXT file's background task is never blocked
-    /// behind hashing gigabytes — critical when the completion is
-    /// delivered in a short background relaunch wake. A pending file
-    /// is skipped by the run's advance logic (its bytes are on disk)
-    /// but is NOT complete: no `.complete` marker, not usable for
-    /// generation, until the deferred validation marks it complete
-    /// (or deletes and re-downloads it on a hash mismatch).
-    var landedPendingValidation: Bool = false
-    /// Expected SHA-256 from the HF blobs API (`lfs.sha256`), present
-    /// for every LFS file in these repos — all the safetensors carry
-    /// one (Build 4). Nil for small non-LFS files and for state
-    /// written before the plan was refreshed by Build 4.
-    var sha256: String? = nil
-    /// The on-disk copy passed SHA-256 verification against `sha256`.
-    /// Reset whenever the file is (re)downloaded or invalidated, so a
-    /// file is hash-verified exactly once per landed copy.
-    var hashVerified: Bool = false
-    /// Times this file failed integrity validation (repair scan or
-    /// the completion path). At 2 the automatic repair stops and the
-    /// file waits for the manual Repair action, so a persistently
-    /// bad download cannot loop forever.
-    var integrityFailures: Int = 0
-
-    // Manual Codable: the synthesized decoder throws on missing keys
-    // even for properties with defaults, which would make Build 2/3
-    // state files (no sha256 / hashVerified / integrityFailures)
-    // unreadable. Every field decodes as decodeIfPresent with the
-    // same defaults, so old state loads unchanged and good files are
-    // never re-downloaded.
-    private enum CodingKeys: String, CodingKey {
-        case name, size, completed, bytesDownloaded, resumeData
-        case sha256, hashVerified, integrityFailures
-        case landedPendingValidation
-        case downloadSource
-    }
-
-    init(name: String, size: Int64 = -1) {
-        self.name = name
-        self.size = size
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        name = try container.decode(String.self, forKey: .name)
-        size = try container.decodeIfPresent(Int64.self, forKey: .size) ?? -1
-        completed = try container.decodeIfPresent(Bool.self, forKey: .completed) ?? false
-        bytesDownloaded = try container.decodeIfPresent(Int64.self, forKey: .bytesDownloaded) ?? 0
-        resumeData = try container.decodeIfPresent(Data.self, forKey: .resumeData)
-        sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
-        hashVerified = try container.decodeIfPresent(Bool.self, forKey: .hashVerified) ?? false
-        integrityFailures = try container.decodeIfPresent(Int.self, forKey: .integrityFailures) ?? 0
-        landedPendingValidation = try container.decodeIfPresent(Bool.self, forKey: .landedPendingValidation) ?? false
-        downloadSource = try container.decodeIfPresent(String.self, forKey: .downloadSource)
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(name, forKey: .name)
-        try container.encode(size, forKey: .size)
-        try container.encode(completed, forKey: .completed)
-        try container.encode(bytesDownloaded, forKey: .bytesDownloaded)
-        try container.encodeIfPresent(resumeData, forKey: .resumeData)
-        try container.encodeIfPresent(sha256, forKey: .sha256)
-        try container.encode(hashVerified, forKey: .hashVerified)
-        try container.encode(integrityFailures, forKey: .integrityFailures)
-        try container.encode(landedPendingValidation, forKey: .landedPendingValidation)
-        try container.encodeIfPresent(downloadSource, forKey: .downloadSource)
-    }
-}
+// Build 30: the persistent plan-state structs (DownloadStateFile /
+// TierDownloadState / RepoDownloadState / FileDownloadState) moved
+// to ModelBundles.swift, with the pure plan logic — the Build 24
+// extraction pattern, so TierMemoryTests compiles the REAL plan
+// reconciliation, not a stand-in.
 
 // MARK: - UI snapshot
 
@@ -444,6 +338,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     private var failoverAttemptsThisRun = 0
     private var lastFailoverAttemptAt: Date?
     private var failoverEvaluationInFlight = false
+    // Build 30 state: the plan-gap recovery budget. Set when the
+    // advance finds no next file while the plan does not cover the
+    // catalogue and kicks off its ONE refresh attempt; reset at
+    // run activation and whenever a file begins (progress closes
+    // the gap the budget was spent on). Guarded by `lock`.
+    private var planGapRecoveryAttempted = false
     /// Set when the live task was cancelled for a source switch;
     /// the error callback then restarts the file from the new
     /// source instead of failing the run (the watchdog's stall
@@ -494,7 +394,56 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     override init() {
         persisted = Self.loadPersistedState() ?? DownloadStateFile()
         super.init()
+        // Build 30: reconcile the loaded plan against the current
+        // catalogue BEFORE anything reads it (restore, the repair
+        // scan, the death-evidence counts below). This is the one
+        // load-time reconcile point; buildPlan reconciles again at
+        // every refresh.
+        reconcilePersistedPlans()
         capturePreviousDownloadDeath()
+    }
+
+    // MARK: - Plan reconciliation (Build 30)
+
+    /// Prunes every persisted tier plan to its tier's catalogue
+    /// (ModelBundles.reconciledPlan) and persists when anything was
+    /// dropped. Runs at init, before restore / repairScan / any
+    /// snapshot: from the first read on, the scan, the totals, the
+    /// space gate and the advance all see the same reconciled
+    /// plan, so a retired repo's files can never be invalidated
+    /// into a repair run that cannot download them (the Build 29
+    /// wedge), and ModelCleanup deleting a retired folder can
+    /// never strand plan entries again — the cleanup-vs-scan
+    /// ordering stops mattering.
+    private func reconcilePersistedPlans() {
+        lock.lock()
+        var changed = false
+        for (tierRaw, tierState) in persisted.tiers {
+            guard let tier = PlannerTier(rawValue: tierRaw) else { continue }
+            let reconciled = ModelBundles.reconciledPlan(tierState, for: tier)
+            if reconciled.repos.map(\.repoID) != tierState.repos.map(\.repoID) {
+                persisted.tiers[tierRaw] = reconciled
+                changed = true
+            }
+        }
+        if changed { persistLocked() }
+        lock.unlock()
+    }
+
+    /// The same prune for one tier, at the refresh point: the top
+    /// of buildPlan, so a plan refresh never merges the current
+    /// catalogue into a plan still carrying retired entries.
+    /// Call WITHOUT the lock held.
+    private func reconcilePlan(tier: PlannerTier) {
+        lock.lock()
+        if let tierState = persisted.tiers[tier.rawValue] {
+            let reconciled = ModelBundles.reconciledPlan(tierState, for: tier)
+            if reconciled.repos.map(\.repoID) != tierState.repos.map(\.repoID) {
+                persisted.tiers[tier.rawValue] = reconciled
+                persistLocked()
+            }
+        }
+        lock.unlock()
     }
 
     // MARK: - Download-death evidence (Build 10)
@@ -696,6 +645,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         failoverEvaluationInFlight = false
         rateSamples = []
         currentTaskBeganAt = nil
+        // Build 30: and a fresh plan-gap recovery budget.
+        planGapRecoveryAttempted = false
         lock.unlock()
         // Build 10: mark the run active for download-death
         // detection — cleared on every orderly stop path.
@@ -1161,8 +1112,15 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         }
 
         var invalidated: [String] = []
-        for repoState in tierState.repos {
-            let repo = BundleRepo(repoID: repoState.repoID, approxMegabytes: 0)
+        // Build 30 (defence in depth): iterate the tier's
+        // CATALOGUE repos and look each up in the plan — never the
+        // plan's own repo list. The plan is pruned at load and at
+        // every refresh, so the two agree; if a stale entry ever
+        // survived anyway, it can no longer be scanned, invalidated
+        // or turned into a repair candidate here.
+        for repo in ModelBundles.repos(for: tier) {
+            guard let repoState = tierState.repos.first(where: { $0.repoID == repo.repoID })
+            else { continue }
             let directory = ModelBundles.repoDirectory(repo)
             var repoInvalidated = false
             // Build 11 (A14): a capped (twice-failed) file was
@@ -1572,19 +1530,14 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         return nil
     }
 
-    /// Bytes still to fetch for the tier: sum over incomplete files of
-    /// (size − already downloaded). Files with unknown size count as 0
-    /// (in practice only tiny metadata lacks a blobs-API size).
-    /// Call with lock held.
+    /// Bytes still to fetch for the tier. Call with lock held.
+    /// Build 30: the arithmetic is ModelBundles' pure
+    /// `remainingBytes` — summed over CATALOGUE repos only, so the
+    /// space gate can never again budget a retired repo's phantom
+    /// bytes (Build 29: 4.35 GB of work no run could start).
     private func remainingBytesLocked(tier: PlannerTier) -> Int64 {
         guard let tierState = persisted.tiers[tier.rawValue] else { return 0 }
-        var remaining: Int64 = 0
-        for repoState in tierState.repos {
-            for file in repoState.files where !file.completed && file.size > 0 {
-                remaining += max(0, file.size - file.bytesDownloaded)
-            }
-        }
-        return remaining
+        return ModelBundles.remainingBytes(in: tierState, for: tier)
     }
 
     /// Self-locking variant for callers that don't hold the lock.
@@ -1815,6 +1768,28 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
                 return
             }
         }
+        // Build 30: the plan-gap backstop. A run with no live
+        // task, no hash outstanding and a plan that does not cover
+        // the catalogue has no work it can ever start — the
+        // Build 29 wedge idled exactly there, invisible to the
+        // stall logic below because no file had ever begun
+        // (hasBegunFile false). The advance now refreshes the
+        // plan when it meets this state (recoverFromPlanGap);
+        // this is the timed verdict for any gap that path cannot
+        // close — the refresh deferred in a background wake, or
+        // an offline refresh — so the run still lands in the
+        // named planOutOfDate state instead of a fake
+        // "Downloading" forever. The validation drain is
+        // excluded (hashes outstanding = progress, handled
+        // below), and a covered plan keeps the stall logic.
+        if currentDownloadTask == nil, let tier = currentTier,
+           !hasPendingValidationLocked(tier: tier),
+           !planIsCompleteLocked(tier: tier),
+           Date().timeIntervalSince(lastProgressAt) > 60 {
+            lock.unlock()
+            finishRun(with: .failure(ModelDownloaderError.planOutOfDate))
+            return
+        }
         let idle = Date().timeIntervalSince(lastProgressAt)
         guard idle > 60, hasBegunFile else {
             lock.unlock()
@@ -1885,6 +1860,10 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// files Build 1 completed are recognised by size and not fetched
     /// again).
     private func buildPlan(tier: PlannerTier, source: DownloadSource) async throws {
+        // Build 30: prune first — the merge below only ever adds
+        // or replaces catalogue repos; without the prune a retired
+        // entry would ride along in the plan forever.
+        reconcilePlan(tier: tier)
         for repo in ModelBundles.repos(for: tier) {
             let fetched: [FileDownloadState]
             do {
@@ -2245,16 +2224,61 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
             // persisted plan is partial (a process died mid-plan;
             // the background refresh completes it and reconciles
             // again). The run simply stays active meanwhile.
-            let settled = !hasPendingValidationLocked(tier: tier)
+            let pendingValidation = hasPendingValidationLocked(tier: tier)
+            let settled = !pendingValidation
                 && planIsCompleteLocked(tier: tier)
+            // Build 30: the plan-gap branch. No next file and no
+            // hash outstanding, yet the plan does not cover the
+            // catalogue — the plan is stale or partial and this
+            // run can never advance on its own. That is exactly
+            // how the Build 29 repair run idled in .downloading
+            // forever: its plan named only retired repos, the
+            // advance (catalogue-iterating) found nothing, the
+            // watchdog's hasBegunFile gate kept it invisible, and
+            // no refresh ever ran on that path. Now the gap buys
+            // ONE plan refresh; if the gap survives it, the run
+            // ends in the named planOutOfDate state (see
+            // recoverFromPlanGap). While hashes are outstanding
+            // the run is in its validation drain — that settles
+            // itself and is NOT a gap.
+            let planGap = !pendingValidation && !settled
+            let attemptRecovery = planGap && !planGapRecoveryAttempted
+            if attemptRecovery { planGapRecoveryAttempted = true }
             lock.unlock()
             if settled {
                 finishRun(with: .success(()))
+            } else if attemptRecovery {
+                recoverFromPlanGap(tier: tier)
             }
             return
         }
         lock.unlock()
         beginFile(session: session, tier: tier, repo: next.repo, file: next.file)
+    }
+
+    /// Build 30: the advance found no file to begin while the plan
+    /// does not cover the catalogue. Refresh the plan (which also
+    /// prunes it to the catalogue); the refresh's own reconcile
+    /// advances the run into any files the refreshed plan names.
+    /// If the gap survives the refresh — offline, so buildPlan
+    /// could not fetch the missing repos' file lists — end the
+    /// run in the named planOutOfDate state rather than idling in
+    /// .downloading with zero tasks. The watchdog carries the
+    /// same verdict as a backstop for gaps this path never sees
+    /// (e.g. the refresh was deferred in a background wake).
+    private func recoverFromPlanGap(tier: PlannerTier) {
+        Task {
+            await self.refreshPlanAndValidate(tier: tier)
+            self.lock.lock()
+            let stillGapped = self.running && self.currentTier == tier
+                && self.nextIncompleteLocked(tier: tier) == nil
+                && !self.hasPendingValidationLocked(tier: tier)
+                && !self.planIsCompleteLocked(tier: tier)
+            self.lock.unlock()
+            if stillGapped {
+                self.finishRun(with: .failure(ModelDownloaderError.planOutOfDate))
+            }
+        }
     }
 
     private func beginFile(session: URLSession, tier: PlannerTier, repo: BundleRepo, file: FileDownloadState) {
@@ -2300,6 +2324,9 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
         liveTaskSource = DownloadSource.source(
             for: task.originalRequest?.url ?? task.currentRequest?.url)
         hasBegunFile = true
+        // Build 30: a file beginning IS the gap closing — the
+        // plan-gap recovery budget resets with progress.
+        planGapRecoveryAttempted = false
         lastProgressAt = Date()
         lastObservedTaskIdentifier = task.taskIdentifier
         lastObservedTaskBytes = task.countOfBytesReceived
@@ -2767,27 +2794,27 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     /// Build 8: landed-pending-validation files are skipped — their
     /// bytes are on disk; only their hash is outstanding, and the
     /// deferred validation (not a re-download) settles them.
+    /// Build 30: the search itself is ModelBundles' pure
+    /// `nextIncompleteFile` (catalogue-iterating, host-pinned);
+    /// this wrapper only rehydrates the plan's own file state.
     private func nextIncompleteLocked(tier: PlannerTier) -> (repo: BundleRepo, file: FileDownloadState)? {
-        guard let tierState = persisted.tiers[tier.rawValue] else { return nil }
-        for repo in ModelBundles.repos(for: tier) {
-            guard let repoState = tierState.repos.first(where: { $0.repoID == repo.repoID })
-            else { continue }
-            if let file = repoState.files.first(where: {
-                !$0.completed && !$0.landedPendingValidation
-            }) {
-                return (repo, file)
-            }
-        }
-        return nil
+        guard let tierState = persisted.tiers[tier.rawValue],
+              let next = ModelBundles.nextIncompleteFile(in: tierState, for: tier),
+              let repo = ModelBundles.repos(for: tier).first(where: { $0.repoID == next.repoID }),
+              let file = tierState.repos.first(where: { $0.repoID == next.repoID })?
+                .files.first(where: { $0.name == next.fileName })
+        else { return nil }
+        return (repo, file)
     }
 
     /// True while any landed file still awaits its deferred hash
     /// validation. Call with lock held. A run must not finish while
     /// this holds — the pending files are not complete yet.
+    /// Build 30: ModelBundles' pure `planHasPendingValidation`,
+    /// over catalogue repos like everything else now reads.
     private func hasPendingValidationLocked(tier: PlannerTier) -> Bool {
-        persisted.tiers[tier.rawValue]?.repos.contains { repoState in
-            repoState.files.contains { $0.landedPendingValidation }
-        } ?? false
+        guard let tierState = persisted.tiers[tier.rawValue] else { return false }
+        return ModelBundles.planHasPendingValidation(tierState, for: tier)
     }
 
     /// True when the persisted plan covers every repo of the tier.

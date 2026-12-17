@@ -9,6 +9,12 @@
 // pair (ditRepoIDs / ditConditionsFolderName / ditDecoderFolderName),
 // its planner is the bf16 0.6B lite (plannerBits nil, pin
 // a79448e9…), and a Build 23–28 plan must NOT cover the new set.
+// Build 30 adds the plan-reconciliation pins at the bottom: the
+// plan-state structs + the pure plan logic moved to
+// ModelBundles.swift, so André's exact Build 29 wedged state
+// (39-file Build 23–28 plan, retired folders deleted) is exercised
+// against the REAL reconciledPlan / nextIncompleteFile /
+// remainingBytes the downloader now delegates to.
 //
 // Why this exists: through Build 21 the engine adapter capped the
 // MLX buffer cache at 1 GiB on every tier. The cache holds freed
@@ -218,6 +224,229 @@ expect(!ModelBundles.planCoversCatalogue(plannedRepoIDs: int8RepoIDs, for: .int4
        "the int8 plan does not cover int4 (different turbo + planner)")
 expect(!ModelBundles.planCoversCatalogue(plannedRepoIDs: [], for: .int4),
        "an empty plan covers nothing")
+
+// MARK: - Build 30: plan reconciliation (André's exact Build 29 state)
+//
+// Build 29's wedge, pinned end to end. André's phone launched
+// Build 29 with a plan persisted by Builds 23–28 — the retired
+// whole-bundle turbo (7 files) + 1.7B-4bit planner (13) + text
+// encoder (13) + VAE (6), every file marked complete — and
+// ModelCleanup deleted the two retired folders. The repair scan
+// invalidated the 20 retired files and started a repair run whose
+// advance could never begin any of them. The fixtures below are
+// the REAL file lists (names + byte sizes from the HF blobs API
+// at the pinned revisions, 2026-12-17): the old plan sums to the
+// screenshot's 39 files / 6,232,962,752 B exactly, and the kept
+// text encoder + VAE to its 1.88 GB completed side.
+
+func b30File(_ name: String, _ size: Int64, _ completed: Bool) -> FileDownloadState {
+    var file = FileDownloadState(name: name, size: size)
+    file.completed = completed
+    if completed { file.bytesDownloaded = size }
+    return file
+}
+func b30Repo(_ repoID: String, _ files: [(String, Int64)], _ completed: Bool) -> RepoDownloadState {
+    RepoDownloadState(repoID: repoID, files: files.map { b30File($0.0, $0.1, completed) })
+}
+func b30Bytes(_ plan: TierDownloadState) -> Int64 {
+    plan.repos.reduce(Int64(0)) { $0 + $1.files.reduce(Int64(0)) { $0 + $1.size } }
+}
+func b30Files(_ plan: TierDownloadState) -> Int {
+    plan.repos.reduce(0) { $0 + $1.files.count }
+}
+
+let b30TurboFiles: [(String, Int64)] = [
+    (".gitattributes", 1519), ("LICENSE", 1064), ("NOTICE", 1091),
+    ("README.md", 2290), ("config.json", 2240),
+    ("model.safetensors", 2_617_333_955), ("silence_latent.safetensors", 3_840_120),
+]
+let b30Planner17Files: [(String, Int64)] = [
+    (".gitattributes", 1628), ("LICENSE", 1064), ("NOTICE", 1112),
+    ("README.md", 4476), ("added_tokens.json", 2_217_787),
+    ("chat_template.jinja", 4168), ("config.json", 1837),
+    ("merges.txt", 1_671_853), ("model.safetensors", 1_682_718_701),
+    ("special_tokens_map.json", 1_824_199), ("tokenizer.json", 24_321_939),
+    ("tokenizer_config.json", 14_072_925), ("vocab.json", 2_776_833),
+]
+let b30TEFiles: [(String, Int64)] = [
+    (".gitattributes", 1570), ("LICENSE", 1064), ("NOTICE", 1073),
+    ("README.md", 3399), ("added_tokens.json", 707),
+    ("chat_template.jinja", 4116), ("config.json", 1507),
+    ("merges.txt", 1_671_853), ("model.safetensors", 1_191_588_280),
+    ("special_tokens_map.json", 613), ("tokenizer.json", 11_423_705),
+    ("tokenizer_config.json", 5404), ("vocab.json", 2_776_833),
+]
+let b30VAEFiles: [(String, Int64)] = [
+    (".gitattributes", 1519), ("LICENSE", 1064), ("NOTICE", 1082),
+    ("README.md", 3878), ("config.json", 668),
+    ("model.safetensors", 674_673_616),
+]
+let b30ConditionsFiles: [(String, Int64)] = [
+    (".gitattributes", 1519), ("LICENSE", 1064), ("NOTICE", 1091),
+    ("README.md", 2290), ("config.json", 2240),
+    ("model.safetensors", 1_426_833_681), ("silence_latent.safetensors", 3_840_120),
+]
+let b30DecoderFiles: [(String, Int64)] = [
+    (".gitattributes", 1519), ("LICENSE", 1064), ("NOTICE", 1091),
+    ("README.md", 1982), ("config.json", 2240),
+    ("model.safetensors", 980_483_999),
+]
+let b30Planner06Files: [(String, Int64)] = [
+    (".gitattributes", 1628), ("LICENSE", 1064), ("NOTICE", 1174),
+    ("README.md", 3537), ("added_tokens.json", 2_217_787),
+    ("chat_template.jinja", 4168), ("config.json", 1532),
+    ("merges.txt", 1_671_853), ("model.safetensors", 1_325_804_056),
+    ("special_tokens_map.json", 1_824_199), ("tokenizer.json", 24_321_939),
+    ("tokenizer_config.json", 14_072_925), ("vocab.json", 2_776_833),
+]
+
+// The plan as Build 29 found it on André's phone: the Build 23–28
+// catalogue, every file complete (that is why restore() resumed
+// nothing and the scan was the only actor).
+let b30AndrePlan = TierDownloadState(repos: [
+    b30Repo("andrepato/ACE-Step-1.5-turbo-dit-4bit", b30TurboFiles, true),
+    b30Repo("mlx-community/ACE-Step-1.5-planner-1.7B-4bit", b30Planner17Files, true),
+    b30Repo("mlx-community/ACE-Step-1.5-text-encoder-bf16", b30TEFiles, true),
+    b30Repo("mlx-community/ACE-Step-1.5-vae-fp32", b30VAEFiles, true),
+])
+expect(b30Files(b30AndrePlan) == 39 && b30Bytes(b30AndrePlan) == 6_232_962_752,
+       "Build 30 fixture: André's plan is the screenshot's 39 files / 6.23 GB")
+
+// Reconciliation: the retired repos are dropped; the two catalogue
+// repos that survive — text encoder + VAE, his good 1.88 GB — are
+// kept exactly as persisted.
+let b30Reconciled = ModelBundles.reconciledPlan(b30AndrePlan, for: .int4)
+expect(b30Reconciled.repos.map(\.repoID) == [
+    "mlx-community/ACE-Step-1.5-text-encoder-bf16",
+    "mlx-community/ACE-Step-1.5-vae-fp32",
+], "Build 30: reconcile drops the retired turbo + 1.7B planner, keeps TE + VAE")
+expect(b30Files(b30Reconciled) == 19 && b30Bytes(b30Reconciled) == 1_882_161_951,
+       "Build 30: the kept side is his 19 files / 1.88 GB, untouched")
+expect(b30Reconciled.repos.allSatisfy { $0.files.allSatisfy { $0.completed } },
+       "Build 30: TE + VAE stay complete through reconciliation")
+expect(ModelBundles.reconciledPlan(b30Reconciled, for: .int4).repos.map(\.repoID)
+        == b30Reconciled.repos.map(\.repoID),
+       "Build 30: reconciliation is idempotent")
+
+// The advance classification over the merely-reconciled plan is
+// the GAP — no next file, no hash outstanding, no coverage — the
+// state Build 29 idled in and Build 30's advance/watchdog now
+// resolve by name (refresh, else planOutOfDate). It must NOT
+// classify as finished.
+expect(ModelBundles.nextIncompleteFile(in: b30Reconciled, for: .int4) == nil
+       && !ModelBundles.planHasPendingValidation(b30Reconciled, for: .int4)
+       && !ModelBundles.planCoversCatalogue(
+            plannedRepoIDs: b30Reconciled.repos.map(\.repoID), for: .int4),
+       "Build 30: reconciled-only plan classifies as the plan gap, never as finished")
+expect(ModelBundles.remainingBytes(in: b30Reconciled, for: .int4) == 0,
+       "Build 30: nothing remains over the kept repos")
+
+// The phantom budget, pinned: even WITHOUT pruning, the post-scan
+// shape (retired files invalidated → incomplete) can never be
+// budgeted again — remainingBytes reads catalogue repos only.
+var b30PostScan = b30AndrePlan
+for repoIndex in b30PostScan.repos.indices
+where b30PostScan.repos[repoIndex].repoID.contains("turbo-dit-4bit")
+    || b30PostScan.repos[repoIndex].repoID.contains("planner-1.7B") {
+    for fileIndex in b30PostScan.repos[repoIndex].files.indices {
+        b30PostScan.repos[repoIndex].files[fileIndex].completed = false
+        b30PostScan.repos[repoIndex].files[fileIndex].bytesDownloaded = 0
+    }
+}
+expect(ModelBundles.remainingBytes(in: b30PostScan, for: .int4) == 0,
+       "Build 30: a retired repo's invalidated files budget 0 bytes, pruned or not")
+
+// The refresh merge (what buildPlan stores after fetching the new
+// repos' file lists): the plan now covers the catalogue, totals
+// are the real Build 29 set, and the gate passes on André's
+// 5.78 GB free with the app's 512 MiB safety margin
+// (ModelDownloader.spaceSafetyMargin, mirrored here — the
+// downloader itself does not compile on the host).
+var b30Merged = b30Reconciled
+b30Merged.repos.append(b30Repo(
+    "andrepato/ACE-Step-1.5-turbo-dit-4bit-conditions", b30ConditionsFiles, false))
+b30Merged.repos.append(b30Repo(
+    "andrepato/ACE-Step-1.5-turbo-dit-4bit-decoder", b30DecoderFiles, false))
+b30Merged.repos.append(b30Repo(
+    "mlx-community/ACE-Step-1.5-planner-0.6B-bf16", b30Planner06Files, false))
+expect(ModelBundles.planCoversCatalogue(
+        plannedRepoIDs: b30Merged.repos.map(\.repoID), for: .int4),
+       "Build 30: the refreshed plan covers the Build 29 catalogue")
+expect(b30Files(b30Merged) == 45 && b30Bytes(b30Merged) == 5_666_038_546,
+       "Build 30: refreshed totals are the real 45 files / 5.67 GB catalogue")
+let b30Remaining = ModelBundles.remainingBytes(in: b30Merged, for: .int4)
+expect(b30Remaining == 3_783_876_595,
+       "Build 30: remaining after reconciliation is the real ≈3.78 GB of new bundles")
+expect(b30Remaining + 512 * 1024 * 1024 <= 5_780_000_000,
+       "Build 30: the space gate passes against André's 5.78 GB free")
+
+// The wedge regression: a repair run's advance over the
+// reconciled + refreshed plan ALWAYS has a next file or finishes.
+// Simulate the advance faithfully — take the pure next file, mark
+// it landed-complete, repeat — and require a file at every step
+// until the plan classifies as finished.
+var b30RunPlan = b30Merged
+var b30Steps = 0
+while let next = ModelBundles.nextIncompleteFile(in: b30RunPlan, for: .int4) {
+    b30Steps += 1
+    let repoIndex = b30RunPlan.repos.firstIndex { $0.repoID == next.repoID }!
+    let fileIndex = b30RunPlan.repos[repoIndex].files.firstIndex { $0.name == next.fileName }!
+    b30RunPlan.repos[repoIndex].files[fileIndex].completed = true
+    b30RunPlan.repos[repoIndex].files[fileIndex].bytesDownloaded =
+        b30RunPlan.repos[repoIndex].files[fileIndex].size
+    expect(b30Steps <= 26, "Build 30: the simulated advance terminates")
+}
+expect(b30Steps == 26,
+       "Build 30: the advance finds all 26 new files, one by one (7 + 6 + 13)")
+expect(ModelBundles.nextIncompleteFile(in: b30RunPlan, for: .int4) == nil
+       && ModelBundles.planCoversCatalogue(
+            plannedRepoIDs: b30RunPlan.repos.map(\.repoID), for: .int4)
+       && !ModelBundles.planHasPendingValidation(b30RunPlan, for: .int4)
+       && ModelBundles.remainingBytes(in: b30RunPlan, for: .int4) == 0,
+       "Build 30: after the last file the plan classifies as finished — no third state")
+
+// The first file the advance picks is the conditions half's first
+// file — the run André's phone could never start in Build 29.
+let b30First = ModelBundles.nextIncompleteFile(in: b30Merged, for: .int4)
+expect(b30First?.repoID == "andrepato/ACE-Step-1.5-turbo-dit-4bit-conditions"
+       && b30First?.fileName == ".gitattributes",
+       "Build 30: the advance's first pick is the conditions repo's first file")
+
+// Partial progress in a kept repo survives reconciliation
+// byte-for-byte (flags and byte counts), not just completeness.
+var b30Partial = TierDownloadState(repos: [
+    b30Repo("mlx-community/ACE-Step-1.5-vae-fp32", b30VAEFiles, true),
+    b30Repo("andrepato/ACE-Step-1.5-turbo-dit-4bit", b30TurboFiles, true),
+])
+b30Partial.repos[0].files[5].completed = false
+b30Partial.repos[0].files[5].bytesDownloaded = 123_456_789
+let b30PartialReconciled = ModelBundles.reconciledPlan(b30Partial, for: .int4)
+expect(b30PartialReconciled.repos.count == 1
+       && b30PartialReconciled.repos[0].files[5].completed == false
+       && b30PartialReconciled.repos[0].files[5].bytesDownloaded == 123_456_789
+       && ModelBundles.remainingBytes(in: b30PartialReconciled, for: .int4)
+            == 674_673_616 - 123_456_789,
+       "Build 30: a kept repo's partial file keeps its exact state and remaining bytes")
+
+// iPad regression: an int8 plan naming exactly the int8 catalogue
+// reconciles to itself — same repos, same order, still complete,
+// classified finished. (Synthetic small file lists: only the repo
+// set and states are under test here.)
+let b30Int8Plan = TierDownloadState(repos: [
+    b30Repo("mlx-community/ACE-Step-1.5-turbo-bf16",
+            [("config.json", 2240), ("model.safetensors", 4_787_825_596)], true),
+    b30Repo("mlx-community/ACE-Step-1.5-planner-1.7B-8bit",
+            [("config.json", 1837), ("model.safetensors", 3_380_000_000)], true),
+    b30Repo("mlx-community/ACE-Step-1.5-text-encoder-bf16", b30TEFiles, true),
+    b30Repo("mlx-community/ACE-Step-1.5-vae-fp32", b30VAEFiles, true),
+])
+let b30Int8Reconciled = ModelBundles.reconciledPlan(b30Int8Plan, for: .int8)
+expect(b30Int8Reconciled.repos.map(\.repoID) == b30Int8Plan.repos.map(\.repoID)
+       && ModelBundles.planCoversCatalogue(
+            plannedRepoIDs: b30Int8Reconciled.repos.map(\.repoID), for: .int8)
+       && ModelBundles.nextIncompleteFile(in: b30Int8Reconciled, for: .int8) == nil
+       && ModelBundles.remainingBytes(in: b30Int8Reconciled, for: .int8) == 0,
+       "Build 30: the int8 (iPad) plan reconciles to itself, complete")
 
 print(failures == 0 ? "TierMemoryTests: ALL PASS (\(checks) checks)" : "TierMemoryTests: \(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

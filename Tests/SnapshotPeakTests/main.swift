@@ -138,6 +138,57 @@ expect(legacy?.kernelPeakMB == nil && legacy?.limitRemainingMB == nil,
 expect(legacy?.stagePeakMB["load-planner"] == 1834,
        "legacy per-stage peaks survive the decode")
 
+// MARK: - Build 31: the decode curve + pacing merge into the snapshot
+//
+// The Build 30 decode death is the case: the process died inside a
+// decode window and the leftover's last write (1,060 MB) could not
+// say whether a window had spiked. From Build 31 the curve the
+// engine beats delivered is merged at every write and persisted —
+// the leftover carries the fatal window's own samples.
+
+recorder.begin(tier: "int4", durationSeconds: 60, stage: "load-vae")
+var merge = RunInProgressRecorder.DecodeThermalState()
+merge.curveMB = [820, 905, 1310, 990]
+merge.windowPeaksMB = [905]
+merge.thermalPacedSeconds = 4.0
+merge.thermalTimeline = "now serious; paced 4.0s so far"
+recorder.update(stage: "decode", footprintMB: 990, availableMB: 1472,
+                stagePeaks: ["decode": 1310], decodeThermal: merge)
+snap = readSnapshot(recorder.url)
+expect(snap?.decodeCurveMB == [820, 905, 1310, 990],
+       "the decode curve persists into the snapshot")
+expect(snap?.decodePeakMB == 1310,
+       "the snapshot's decode peak derives from the curve")
+expect(snap?.decodeWindowPeaksMB == [905],
+       "completed window peaks persist")
+expect(snap?.thermalPacedSeconds == 4.0 && snap?.thermalTimeline == "now serious; paced 4.0s so far",
+       "pacing totals + timeline persist")
+
+// A later write WITHOUT the bundle (the 1 Hz ticker between beats)
+// must not erase the curve.
+recorder.update(stage: "decode", footprintMB: 1000, availableMB: 1462)
+snap = readSnapshot(recorder.url)
+expect(snap?.decodeCurveMB == [820, 905, 1310, 990],
+       "a bundle-less write keeps the persisted curve")
+expect(snap?.thermalPacedSeconds == 4.0,
+       "a bundle-less write keeps the pacing totals")
+
+// A later beat with a longer curve replaces it (latest wins), and
+// the peak follows the curve's maximum down OR up — it is the
+// curve's own max, not a second peak-hold.
+var merge2 = RunInProgressRecorder.DecodeThermalState()
+merge2.curveMB = [820, 905, 1310, 990, 1105, 2460]
+merge2.windowPeaksMB = [905, 1310]
+recorder.update(stage: "decode", footprintMB: 1105, availableMB: 1357,
+                decodeThermal: merge2)
+snap = readSnapshot(recorder.url)
+expect(snap?.decodeCurveMB?.count == 6 && snap?.decodePeakMB == 2460,
+       "a longer later curve replaces and re-peaks (the transient shape)")
+expect(snap?.decodeWindowPeaksMB == [905, 1310],
+       "window peaks replace with the beat's list")
+expect(legacy?.decodeCurveMB == nil && legacy?.thermalPacedSeconds == nil,
+       "a legacy leftover reports no decode curve / pacing (nil, not fabricated)")
+
 // MARK: - finish() removes the file (a clean end leaves no leftover)
 
 recorder.finish()

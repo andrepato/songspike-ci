@@ -211,32 +211,42 @@ public final class AutoencoderOobleck: Module {
     /// Full decode: latents `[B, T, 64]` → audio `[B, 1920·T, 2]`.
     public func decode(_ latents: MLXArray) -> MLXArray { decoder(latents.asType(dtype)) }
 
-    /// `_mlx_decode_single`: windows of `chunk` (≥ 192) frames with `overlap` frames each side discarded; cache cleared every 4.
+    /// `_mlx_decode_single`: windows of `chunk` frames with `overlap` frames each side discarded; cache cleared every 4.
     /// `onWindow(done, total)` runs after every window; whatever it throws (a cancellation) is rethrown unchanged.
+    ///
+    /// Build 31: the window geometry lives in `DecodeWindowGeometry`
+    /// (pure, host-tested) and the historical `max(192, chunk)` clamp
+    /// is gone — the only floor is a positive core stride
+    /// (chunk > 2·overlap). The clamp was never a correctness bound:
+    /// what correctness needs is `overlap` ≥ the decoder's one-sided
+    /// receptive-field reach, ≈ 9–10 latent frames for the shipped
+    /// config (see DecodeWindowGeometry.swift for the sum). The app
+    /// now decodes at chunk 128 / overlap 32 — the same 64-frame
+    /// core stride as the old 192/64, every kept frame's receptive
+    /// field inside its window with a ≥ 3× margin, and per-window
+    /// temporaries a third smaller.
     public func decodeChunked(_ latents: MLXArray, chunk: Int = 512, overlap: Int = 64, onWindow: ((Int, Int) throws -> Void)? = nil) throws -> MLXArray {
         let z = latents.asType(dtype)
         let frames = z.dim(1)
-        let mlxChunk = max(192, chunk)
-        if frames <= mlxChunk { let y = decode(z); eval(y); try onWindow?(1, 1); return y }
-        let stride = mlxChunk - 2 * overlap
-        let steps = (frames + stride - 1) / stride
+        let windows = DecodeWindowGeometry.windows(frames: frames, chunk: chunk, overlap: overlap)
+        if windows.count <= 1 {
+            let y = decode(z); eval(y); try onWindow?(1, 1); return y
+        }
         var parts: [MLXArray] = []
         var factor: Double? = nil
-        for i in 0 ..< steps {
-            let coreStart = i * stride, coreEnd = min(coreStart + stride, frames)
-            let winStart = max(0, coreStart - overlap), winEnd = min(frames, coreEnd + overlap)
-            let piece = decode(z[0..., winStart ..< winEnd, 0...])
+        for (i, w) in windows.enumerated() {
+            let piece = decode(z[0..., w.winStart ..< w.winEnd, 0...])
             eval(piece)
-            let f = factor ?? Double(piece.dim(1)) / Double(winEnd - winStart)
+            let f = factor ?? Double(piece.dim(1)) / Double(w.winEnd - w.winStart)
             factor = f
-            let trimStart = Int((Double(coreStart - winStart) * f).rounded(.toNearestOrEven))
-            let trimEnd = Int((Double(winEnd - coreEnd) * f).rounded(.toNearestOrEven))
+            let trimStart = Int((Double(w.trimStartFrames) * f).rounded(.toNearestOrEven))
+            let trimEnd = Int((Double(w.trimEndFrames) * f).rounded(.toNearestOrEven))
             let endIdx = trimEnd > 0 ? piece.dim(1) - trimEnd : piece.dim(1)
             let trimmed = piece[0..., trimStart ..< endIdx, 0...]
             eval(trimmed)
             parts.append(trimmed)
             if (i + 1) % 4 == 0 { Memory.clearCache() }
-            try onWindow?(i + 1, steps)
+            try onWindow?(i + 1, windows.count)
         }
         return concatenated(parts, axis: 1)
     }

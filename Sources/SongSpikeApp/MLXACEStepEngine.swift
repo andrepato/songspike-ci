@@ -40,6 +40,42 @@ import ACEStepCore
 /// every planner token — hundreds of main-actor hops per run. Forward
 /// at most one beat per 200 ms, except stage changes and completion
 /// beats, which always go through.
+/// Build 31: the engine thread's shared pacing/instrumentation
+/// state — the last stage the progress closure saw, read by the
+/// checkpoint closure (the pre-decode checkpoint is recognised by
+/// the load-vae stage still being current). Both closures fire on
+/// the pipeline's own thread; the lock is for the capture rules,
+/// not contention.
+private final class EngineRunState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stage = ""
+    func noteStage(_ stage: String) {
+        lock.lock()
+        self.stage = stage
+        lock.unlock()
+    }
+    var lastStage: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return stage
+    }
+}
+
+/// Build 31: the Darwin thermal state in the pacer's vocabulary.
+private func currentThermalLevel() -> ThermalLevel {
+    #if canImport(Darwin)
+    switch ProcessInfo.processInfo.thermalState {
+    case .nominal: return .nominal
+    case .fair: return .fair
+    case .serious: return .serious
+    case .critical: return .critical
+    @unknown default: return .unknown
+    }
+    #else
+    return .unknown
+    #endif
+}
+
 private final class ProgressThrottler: @unchecked Sendable {
     private let lock = NSLock()
     private var lastForwarded = Date.distantPast
@@ -144,13 +180,35 @@ struct MLXACEStepEngine: MusicEngine {
                 seed: UInt64(request.seed)
             )
             req.timestamps = false
-            // Build 5 (review fix 4): 128-frame VAE decode windows —
-            // the engine author measured −1.4 GB of decode peak for
-            // this (the decoder clamps the effective window to its
-            // 192-frame minimum given the 64-frame overlap).
+            // Build 5 (review fix 4): chunked VAE decode — the
+            // engine author measured −1.4 GB of decode peak for
+            // windowing (the handler's 512-frame default was the
+            // memory hog).
+            // Build 31: 128-frame windows with a 32-frame overlap.
+            // Through Build 30 the engine clamped the window to a
+            // 192-frame minimum (with the 64-frame overlap), so the
+            // 128 ask never took effect. The clamp is gone; the
+            // pair (128, 32) keeps the old 64-frame core stride,
+            // and 32 frames of context is ≥ 3× the decoder's
+            // one-sided receptive-field reach (≈ 9–10 frames,
+            // summed from the shipped VAE config) — every kept
+            // frame's full receptive field stays inside its
+            // window, so the audio is unchanged by construction
+            // (DecodeWindowGeometry.swift in the engine, and its
+            // tests). Per-window temporaries shrink by a third.
             req.vaeChunk = 128
+            req.vaeOverlap = 32
 
             let throttler = ProgressThrottler()
+            // Build 31: thermal pacing + decode instrumentation,
+            // both driven from the two closures below (see
+            // ThermalPacing.swift for the design and the evidence
+            // it answers — the Build 30 decode death at low
+            // footprint after 199 s at serious).
+            let pacer = ThermalPacer(levelProvider: currentThermalLevel)
+            let decodeRecorder = DecodeCurveRecorder(
+                footprintMB: { MemorySampler.footprintBytes().map(MemorySampler.megabytes) })
+            let runState = EngineRunState()
             let song: ACEStepSong
             do {
                 // `generate` is wrapped in MLX's withError inside the
@@ -165,8 +223,27 @@ struct MLXACEStepEngine: MusicEngine {
                 song = try pipe!.generate(
                     req,
                     progress: { phase, done, total in
+                        runState.noteStage(phase)
+                        pacer.noteStage(phase)
+                        // Build 31: the decode sampler starts
+                        // ticking at the VAE load (it records only
+                        // once the pre-decode checkpoint opens the
+                        // first window), and every decode beat
+                        // closes a window in the recorder BEFORE
+                        // its snapshot is taken for the beat.
+                        if phase == "load-vae" { decodeRecorder.startThread() }
+                        if phase == "decode" { decodeRecorder.noteWindowCompleted() }
                         let fraction = total > 0 ? Double(done) / Double(total) : nil
-                        guard throttler.shouldForward(stage: phase, fraction: fraction) else { return }
+                        // Build 31: decode beats always forward —
+                        // each one is a window boundary, and the
+                        // snapshot write it triggers in the view
+                        // model is the persistence the fatal-window
+                        // evidence needs. Windows are ≥ ~0.5 s
+                        // apart in practice, so this is not the
+                        // per-token flood the throttler exists for.
+                        guard phase == "decode" || phase == "vae-done"
+                            || throttler.shouldForward(stage: phase, fraction: fraction)
+                        else { return }
                         // Build 29: the MLX allocator's stats ride
                         // every forwarded beat — sampled HERE, on
                         // the engine thread, at the moment the
@@ -175,11 +252,19 @@ struct MLXACEStepEngine: MusicEngine {
                         // sampled from inside the engine, not by the
                         // view model's 250 ms ticker after the fact).
                         let mlx = ACEStepMemory.stats()
+                        // Build 31: pacing state + the decode curve
+                        // ride the beat into the run record.
+                        let curve = (phase == "decode" || phase == "vae-done")
+                            ? decodeRecorder.snapshot() : nil
                         progress(EngineProgress(
                             stage: phase, fraction: fraction,
                             mlxActiveMB: Double(mlx.active) / 1_000_000,
                             mlxCacheMB: Double(mlx.cache) / 1_000_000,
-                            mlxPeakMB: Double(mlx.peak) / 1_000_000))
+                            mlxPeakMB: Double(mlx.peak) / 1_000_000,
+                            thermalPacedSeconds: pacer.totalPacedSeconds,
+                            thermalLevelName: pacer.currentLevel.name,
+                            decodeCurveMB: curve?.curveMB,
+                            decodeWindowPeaksMB: curve?.windowPeaksMB))
                     },
                     checkpoint: {
                         // The engine's own packages pass
@@ -195,16 +280,38 @@ struct MLXACEStepEngine: MusicEngine {
                         if cancellation.isCancelled {
                             throw CancellationError()
                         }
+                        // Build 31: the checkpoint right after the
+                        // VAE load (load-vae still the current
+                        // stage) is the last one before
+                        // decodeChunked — open the decode record
+                        // there so the curve is decode's own, not
+                        // the load's tail.
+                        if runState.lastStage == "load-vae" {
+                            decodeRecorder.beginDecode()
+                        }
+                        // Build 31: thermal pacing. At ≥ serious
+                        // the pacer sleeps (bounded, sliced); a
+                        // stop landing mid-pause aborts the sleep
+                        // and is thrown here as the same
+                        // CancellationError the flag path throws,
+                        // so the recorded stop source is unchanged.
+                        // A pause is not an interruption and is
+                        // never recorded as one.
+                        if pacer.checkpoint(shouldAbort: { cancellation.isCancelled }) {
+                            throw CancellationError()
+                        }
                     }
                 )
             } catch {
                 // Build 5 (fix 3): release the pipeline, THEN clear
                 // the cache — on the error path too. Build 4 cleared
                 // only on success, and before the release.
+                _ = decodeRecorder.stop()
                 pipe = nil
                 ACEStepMemory.clearCache()
                 throw error
             }
+            let decodeRecord = decodeRecorder.stop()
             pipe = nil
             ACEStepMemory.clearCache()
 
@@ -220,7 +327,11 @@ struct MLXACEStepEngine: MusicEngine {
             ].compactMap { $0 }.joined(separator: " · ")
             return GenerationOutput(
                 wavURL: outputURL,
-                metadataSummary: summary
+                metadataSummary: summary,
+                thermalTimeline: pacer.timelineSummary.isEmpty ? nil : pacer.timelineSummary,
+                thermalPacedSeconds: pacer.totalPacedSeconds,
+                decodeCurveMB: decodeRecord.curveMB.isEmpty ? nil : decodeRecord.curveMB,
+                decodeWindowPeaksMB: decodeRecord.windowPeaksMB.isEmpty ? nil : decodeRecord.windowPeaksMB
             )
         }.value
         #else

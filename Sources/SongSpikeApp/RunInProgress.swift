@@ -57,6 +57,28 @@ struct RunInProgressSnapshot: Codable, Sendable {
     /// death record shows the headroom the kernel saw, not only
     /// the footprint + available the limit is inferred from.
     var limitRemainingMB: Double? = nil
+    /// Build 31: the decode footprint curve (200 ms samples, MB,
+    /// oldest → newest) and the completed decode windows' peaks,
+    /// merged from the engine beats at every write from the first
+    /// decode beat on. This is the fatal-window evidence: the
+    /// Build 30 iPhone 13 run died at decode with the last write
+    /// at 1,060 MB — whether a window spiked between writes was
+    /// unknowable. A leftover snapshot now carries the curve
+    /// inside the window that killed it, or proves none rose.
+    /// Optional so Build ≤30 leftovers still decode.
+    var decodeCurveMB: [Double]? = nil
+    var decodeWindowPeaksMB: [Double]? = nil
+    /// Build 31: the decode curve's maximum — the decode stage's
+    /// true sampled peak, distinct from the 250 ms stage peaks
+    /// (the curve samples at 200 ms on the engine's own thread
+    /// cadence and only during decode).
+    var decodePeakMB: Double? = nil
+    /// Build 31: thermal pacing so far — seconds slept by the
+    /// pacer and the timeline line (start level, changes, pacing
+    /// totals). A killed run's leftover shows whether it died hot
+    /// and paced, or hot and unpaced, or cool.
+    var thermalPacedSeconds: Double? = nil
+    var thermalTimeline: String? = nil
 }
 
 final class RunInProgressRecorder: @unchecked Sendable {
@@ -95,8 +117,21 @@ final class RunInProgressRecorder: @unchecked Sendable {
     /// not just the values that happened to coincide with a write
     /// tick — a spike caught at 250 ms survives in the record even
     /// when the process dies before the next scheduled write.
+    /// Build 31: the decode/thermal merge bundle — the view
+    /// model's latest engine-beat values, passed at writes that
+    /// carry them. Nil fields keep the snapshot's previous values
+    /// (a 1 Hz ticker write between decode beats must not erase
+    /// the curve the last beat delivered).
+    struct DecodeThermalState {
+        var curveMB: [Double]? = nil
+        var windowPeaksMB: [Double]? = nil
+        var thermalPacedSeconds: Double? = nil
+        var thermalTimeline: String? = nil
+    }
+
     func update(stage: String, footprintMB: Double, availableMB: Double,
-                stagePeaks: [String: Double] = [:]) {
+                stagePeaks: [String: Double] = [:],
+                decodeThermal: DecodeThermalState? = nil) {
         lock.lock()
         guard var s = snapshot else { lock.unlock(); return }
         s.updatedAt = Date()
@@ -117,6 +152,23 @@ final class RunInProgressRecorder: @unchecked Sendable {
         // is the run's exact high-water mark so far).
         s.kernelPeakMB = MemorySampler.kernelPeakFootprintBytes().map(MemorySampler.megabytes)
         s.limitRemainingMB = availableMB
+        // Build 31: decode curve + pacing merge (latest wins; the
+        // peak is derived from the curve so the two never disagree).
+        if let decodeThermal {
+            if let curve = decodeThermal.curveMB {
+                s.decodeCurveMB = curve
+                s.decodePeakMB = curve.max()
+            }
+            if let windows = decodeThermal.windowPeaksMB {
+                s.decodeWindowPeaksMB = windows
+            }
+            if let paced = decodeThermal.thermalPacedSeconds {
+                s.thermalPacedSeconds = paced
+            }
+            if let timeline = decodeThermal.thermalTimeline {
+                s.thermalTimeline = timeline
+            }
+        }
         snapshot = s
         lock.unlock()
         persist()

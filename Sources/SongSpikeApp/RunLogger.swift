@@ -50,6 +50,24 @@ struct RunRecord: Codable, Sendable, Identifiable {
     /// — what MLX held at its worst, independent of the process
     /// footprint. Nil when no engine beat carried a sample.
     var mlxPeakMB: Double? = nil
+    /// Build 31: the decode stage's sampled peak (the 200 ms
+    /// decode curve's maximum) and the per-window peaks — the
+    /// decode-transient evidence. For a "killed" row these come
+    /// from the leftover snapshot's curve. Nil when the run never
+    /// reached decode (or predates Build 31).
+    var decodePeakMB: Double? = nil
+    var decodeWindowPeaksMB: [Double]? = nil
+    /// Build 31: the full decode footprint curve (runs.json only —
+    /// the CSV carries the peaks above; a killed row's notes quote
+    /// the curve's tail). The surviving runs' curves are the
+    /// baseline a fatal curve is judged against.
+    var decodeCurveMB: [Double]? = nil
+    /// Build 31: thermal pacing — total seconds the pacer slept
+    /// and the timeline line (start level, each change with its
+    /// elapsed second, pacing totals). Nil for rows recorded by
+    /// Builds ≤30.
+    var thermalPacedSeconds: Double? = nil
+    var thermalTimeline: String? = nil
 
     var batteryDeltaPercent: Int? {
         guard let before = batteryBeforePercent, let after = batteryAfterPercent else {
@@ -110,11 +128,15 @@ actor RunLogger {
     // extra trailing fields on new rows are unambiguous in order).
     // Build 29: kernel_peak_mb + mlx_peak_mb appended at the END by
     // the same rule.
+    // Build 31: decode_peak_mb + decode_window_peaks +
+    // thermal_paced_s + thermal_timeline appended at the END by
+    // the same rule again.
     static let csvHeader =
         "run,date,device,os,tier,duration_s,cold_warm,wall_s,peak_mem_mb,"
         + "thermal_before,thermal_after,battery_before_pct,battery_after_pct,"
         + "battery_delta_pct,outcome,output_file,seed,notes,last_stage,stage_peaks,"
-        + "kernel_peak_mb,mlx_peak_mb\n"
+        + "kernel_peak_mb,mlx_peak_mb,decode_peak_mb,decode_window_peaks,"
+        + "thermal_paced_s,thermal_timeline\n"
 
     static func csvRow(_ record: RunRecord) -> String {
         let fields: [String] = [
@@ -143,6 +165,12 @@ actor RunLogger {
                 .joined(separator: ";"),
             record.kernelPeakMB.map { String(format: "%.0f", $0) } ?? "",
             record.mlxPeakMB.map { String(format: "%.0f", $0) } ?? "",
+            record.decodePeakMB.map { String(format: "%.0f", $0) } ?? "",
+            (record.decodeWindowPeaksMB ?? [])
+                .map { String(Int($0.rounded())) }
+                .joined(separator: ";"),
+            record.thermalPacedSeconds.map { String(format: "%.1f", $0) } ?? "",
+            record.thermalTimeline ?? "",
         ]
         return fields.map(csvEscape).joined(separator: ",") + "\n"
     }

@@ -31,6 +31,13 @@ public struct ACEStepRequest: Sendable {
     public var planner = PlannerSettings()
     public var sampler = SamplerSettings()
     public var vaeChunk = 512
+    /// Build 31: the decode window overlap (frames discarded on
+    /// each side of a window's kept core). 64 is the upstream
+    /// handler's value; the app passes 32 with a 128-frame chunk —
+    /// the decoder's one-sided receptive-field reach is ≈ 9–10
+    /// latent frames for the shipped VAE config, so 32 keeps a
+    /// ≥ 3× margin (see DecodeWindowGeometry.swift).
+    public var vaeOverlap = 64
     public var normalize = true
     public var normalizationDB: Double = -1
     /// A clip whose timbre the vocals take (`reference_audio`); nil = the silence reference.
@@ -896,7 +903,7 @@ public final class ACEStepPipeline {
         progress?("load-vae", 0, 1)
         let vae = try loadVAE()
         try errorCheck?()
-        var audio = try vae.decodeChunked(latents, chunk: r.vaeChunk) { done, total in
+        var audio = try vae.decodeChunked(latents, chunk: r.vaeChunk, overlap: r.vaeOverlap) { done, total in
             try checkpoint?()
             progress?("decode", done, total)
         }[0]

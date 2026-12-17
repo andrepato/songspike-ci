@@ -237,6 +237,14 @@ final class GenerationViewModel: ObservableObject {
     /// engine-thread samples riding the progress beats (the max the
     /// allocator reported while each stage was current).
     private var stageMLXPeakMB: [String: Double] = [:]
+    /// Build 31: the latest decode curve + window peaks and the
+    /// pacing totals, from the engine beats — merged into every
+    /// in-progress snapshot write so the persisted record carries
+    /// them even if the process dies before the run ends.
+    private var latestDecodeCurveMB: [Double]?
+    private var latestDecodeWindowPeaksMB: [Double]?
+    private var latestThermalPacedSeconds: Double?
+    private var latestThermalLevelName: String?
     private var lastRecorderWrite = Date.distantPast
     private var resignObserver: NSObjectProtocol?
     /// Build 14 (fix 2): the return-to-foreground observer — a
@@ -565,10 +573,31 @@ final class GenerationViewModel: ObservableObject {
                     + (leftover.kernelPeakMB.map {
                         "Kernel peak \(Int($0.rounded())) MB at last write. "
                       } ?? "")
+                    // Build 31: the decode curve's verdict, when
+                    // the dead run reached decode — the fatal
+                    // window's peak and the curve's last samples
+                    // are the transient evidence (or its absence).
+                    + (leftover.decodePeakMB.map { peak in
+                        let windows = (leftover.decodeWindowPeaksMB ?? [])
+                            .map { "\(Int($0.rounded()))" }.joined(separator: "/")
+                        let tail = (leftover.decodeCurveMB ?? []).suffix(12)
+                            .map { "\(Int($0.rounded()))" }.joined(separator: ",")
+                        return "Decode curve peak \(Int(peak.rounded())) MB"
+                            + (windows.isEmpty ? "" : ", window peaks \(windows) MB")
+                            + (tail.isEmpty ? "" : ", last samples [\(tail)] MB") + ". "
+                      } ?? "")
+                    + (leftover.thermalTimeline.map {
+                        "Thermal: \($0). "
+                      } ?? "")
                     + "mlx-swift \(EngineVersions.mlxSwift).",
                 lastStage: leftover.stage,
                 stagePeakMB: leftover.stagePeakMB,
-                kernelPeakMB: leftover.kernelPeakMB
+                kernelPeakMB: leftover.kernelPeakMB,
+                decodePeakMB: leftover.decodePeakMB,
+                decodeWindowPeaksMB: leftover.decodeWindowPeaksMB,
+                decodeCurveMB: leftover.decodeCurveMB,
+                thermalPacedSeconds: leftover.thermalPacedSeconds,
+                thermalTimeline: leftover.thermalTimeline
             )
             Task {
                 var numbered = record
@@ -1065,6 +1094,10 @@ final class GenerationViewModel: ObservableObject {
         peakMemoryMB = 0
         stagePeakMB = [:]
         stageMLXPeakMB = [:]
+        latestDecodeCurveMB = nil
+        latestDecodeWindowPeaksMB = nil
+        latestThermalPacedSeconds = nil
+        latestThermalLevelName = nil
         cancellation.reset()
         // Build 5 (fix 2): keep the screen awake for the whole run —
         // an auto-lock mid-generation was one of the crash paths.
@@ -1156,6 +1189,35 @@ final class GenerationViewModel: ObservableObject {
                             if let mlxPeak = beat.mlxPeakMB {
                                 self.stageMLXPeakMB[beat.stage] = max(
                                     self.stageMLXPeakMB[beat.stage] ?? 0, mlxPeak)
+                            }
+                            // Build 31: pacing totals + the decode
+                            // curve ride the beats — keep the
+                            // latest, and on a DECODE beat write
+                            // the snapshot NOW (each decode beat is
+                            // a window boundary; the persisted
+                            // curve must include the window that
+                            // just closed, not wait for the 1 Hz
+                            // ticker).
+                            if let paced = beat.thermalPacedSeconds {
+                                self.latestThermalPacedSeconds = paced
+                            }
+                            if let level = beat.thermalLevelName {
+                                self.latestThermalLevelName = level
+                            }
+                            if let curve = beat.decodeCurveMB {
+                                self.latestDecodeCurveMB = curve
+                            }
+                            if let windows = beat.decodeWindowPeaksMB {
+                                self.latestDecodeWindowPeaksMB = windows
+                            }
+                            if beat.stage == "decode" || beat.stage == "vae-done" {
+                                self.sampleMemory()
+                                self.inProgress.update(
+                                    stage: beat.stage,
+                                    footprintMB: self.liveMemoryMB,
+                                    availableMB: self.availableMemoryMB,
+                                    stagePeaks: self.stagePeakMB,
+                                    decodeThermal: self.decodeThermalState())
                             }
                             // Build 11 (P0.2): no island popup for
                             // the create chain — foreground-only
@@ -1257,7 +1319,27 @@ final class GenerationViewModel: ObservableObject {
             // limit measured at its start and the pinned engine
             // version (unless the row already carries richer notes).
             let limitNote = "Per-app limit ≈ \(Int(limitAtStartMB.rounded())) MB at run start; mlx-swift \(EngineVersions.mlxSwift)."
-            notes = [extraNotes, notes, limitNote]
+            // Build 31: the thermal + decode evidence lines — in
+            // the notes so André's diagnostics paste carries them,
+            // and in the record's own fields below for the sheet.
+            // The thermal line appears only when the run paced or
+            // peaked at serious+ (ThermalPacer.notesSummary's
+            // rule, mirrored here from the output's fields); the
+            // decode line whenever decode ran.
+            var build31Notes: [String] = []
+            if let output, let timeline = output.thermalTimeline,
+               (output.thermalPacedSeconds ?? 0) > 0
+                || timeline.contains("serious") || timeline.contains("critical") {
+                build31Notes.append("Thermal timeline: \(timeline).")
+            }
+            if let output, let windows = output.decodeWindowPeaksMB, !windows.isEmpty {
+                let peak = output.decodeCurveMB?.max()
+                build31Notes.append(
+                    "Decode: \(windows.count) windows, peaks "
+                    + windows.map { "\(Int($0.rounded()))" }.joined(separator: "/")
+                    + " MB" + (peak.map { ", curve peak \(Int($0.rounded())) MB" } ?? "") + ".")
+            }
+            notes = ([extraNotes, notes, limitNote] + build31Notes)
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
             let wall = Date().timeIntervalSince(started)
@@ -1305,7 +1387,14 @@ final class GenerationViewModel: ObservableObject {
                 // 250 ms number every historical row carries) and
                 // the MLX allocator's worst stage sample.
                 kernelPeakMB: MemorySampler.kernelPeakFootprintBytes().map(MemorySampler.megabytes),
-                mlxPeakMB: stageMLXPeakMB.values.max()
+                mlxPeakMB: stageMLXPeakMB.values.max(),
+                // Build 31: decode peaks + curve and the thermal
+                // pacing record, straight from the engine output.
+                decodePeakMB: output?.decodeCurveMB?.max(),
+                decodeWindowPeaksMB: output?.decodeWindowPeaksMB,
+                decodeCurveMB: output?.decodeCurveMB,
+                thermalPacedSeconds: output?.thermalPacedSeconds,
+                thermalTimeline: output?.thermalTimeline
             )
             do {
                 try await logger.append(record)
@@ -1823,8 +1912,31 @@ final class GenerationViewModel: ObservableObject {
         if isGenerating, Date().timeIntervalSince(lastRecorderWrite) >= writeInterval {
             lastRecorderWrite = Date()
             inProgress.update(stage: stageLabel, footprintMB: liveMemoryMB,
-                              availableMB: availableMemoryMB, stagePeaks: stagePeakMB)
+                              availableMB: availableMemoryMB, stagePeaks: stagePeakMB,
+                              decodeThermal: decodeThermalState())
         }
+    }
+
+    /// Build 31: the snapshot merge bundle from the latest engine
+    /// beats (nil fields keep the snapshot's previous values). The
+    /// timeline line is rebuilt from the pacer's counters the
+    /// beats carried: current level + paced total — the full
+    /// transition history lands in the run record at run end via
+    /// the engine's output; the snapshot's line is the so-far
+    /// summary a killed run leaves behind.
+    private func decodeThermalState() -> RunInProgressRecorder.DecodeThermalState {
+        var state = RunInProgressRecorder.DecodeThermalState()
+        state.curveMB = latestDecodeCurveMB
+        state.windowPeaksMB = latestDecodeWindowPeaksMB
+        state.thermalPacedSeconds = latestThermalPacedSeconds
+        if let level = latestThermalLevelName {
+            var line = "now \(level)"
+            if let paced = latestThermalPacedSeconds, paced > 0 {
+                line += "; paced \(String(format: "%.1f", paced))s so far"
+            }
+            state.thermalTimeline = line
+        }
+        return state
     }
 
     /// Build 27: the killed row's peak — the snapshot's peak-hold

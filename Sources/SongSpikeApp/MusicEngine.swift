@@ -207,12 +207,37 @@ struct EngineProgress: Sendable {
     var mlxActiveMB: Double? = nil
     var mlxCacheMB: Double? = nil
     var mlxPeakMB: Double? = nil
+    /// Build 31: thermal pacing state, read from the pacer on the
+    /// engine thread at the beat — paced seconds so far and the
+    /// current thermal level's name. The view model merges them
+    /// into the in-progress snapshot so a killed run's leftover
+    /// shows how hot it ran and how much it paced.
+    var thermalPacedSeconds: Double? = nil
+    var thermalLevelName: String? = nil
+    /// Build 31: the decode footprint curve (ring buffer, oldest →
+    /// newest, MB) and the completed decode windows' peaks, on
+    /// decode beats and the vae-done beat. The snapshot persists
+    /// them at every write from the first decode beat on, so a
+    /// death inside a decode window leaves that window's curve
+    /// behind.
+    var decodeCurveMB: [Double]? = nil
+    var decodeWindowPeaksMB: [Double]? = nil
 }
 
 struct GenerationOutput: Sendable {
     var wavURL: URL
     /// Planner-chosen bpm / key / caption, as a printable summary.
     var metadataSummary: String
+    /// Build 31: the thermal timeline for the run record
+    /// (ThermalPacer.timelineSummary), nil when the adapter did
+    /// not pace or observe (stub engine).
+    var thermalTimeline: String? = nil
+    /// Build 31: total seconds the pacer slept this run.
+    var thermalPacedSeconds: Double? = nil
+    /// Build 31: the final decode footprint curve + per-window
+    /// peaks (DecodeCurveRecorder), nil when decode never ran.
+    var decodeCurveMB: [Double]? = nil
+    var decodeWindowPeaksMB: [Double]? = nil
 }
 
 enum MusicEngineError: Error, CustomStringConvertible {

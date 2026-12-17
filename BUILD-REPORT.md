@@ -4066,3 +4066,55 @@ lifetime peak; kernel_peak_mb means exactly that value).
 Run 49934659712 on the fixed tree: SUCCESS, 20m51s. The code
 is compile-proven; the build remains UNSHIPPED solely on the
 HF hosting blocker above.
+
+RELEASE RECORD (2026-12-17) — SHIPPED VALID. The hosting
+blocker cleared the same morning: André stored an HF write
+token through the new custom.huggingface connector (fine-
+grained token "Muse", scoped to the andrepato user, repo.write
+verified live via whoami). dit-4bit/run_upload_split_connector.py
+ran upload_split.py with the connector surrogate in HF_TOKEN
+(the real token never exists on this VM; classic LFS forced via
+HF_HUB_DISABLE_XET=1). Both repos created and uploaded; blobs
+verified live through the public API against the staged bundles:
+conditions @ 31d2bb44442cf00a43563143280852c7b97c3187
+(model.safetensors 1,426,833,681 B, sha256 d1066ad8…a622fd —
+exact match), decoder @ 40f06a1082447e0aaebb851c5548e1f71ff233b8
+(980,483,999 B, sha256 60ddcde9…56b90 — exact match). Pins
+landed in ModelBundles.revision(for:) (the combined "main" case
+split into the two per-repo pins; the DO-NOT-SHIP comment is
+gone): songspike ce29ca4, ci mirror 4177daf, trees identical.
+TierMemoryTests 42 ALL PASS and StorageCleanupTests 30 ALL PASS
+re-run on the pinned catalogue — the cleanup figures hold: on a
+phone carrying both retired folders, first Build 29 launch
+reclaims the whole 4-bit bundle + 1.7B-4bit planner (≈4.35 GB);
+the split halves + lite planner are catalogue-kept and unknown
+folders are never touched. CI 49989993488 SUCCESS. Artifact
+verified: arm64, bundle com.andrepato.songspike, Cmlx
+default.metallib exactly 2,388,216 B, binary carries both split
+repo IDs and both pinned SHAs, dSYM UUID
+1E4879DC-66D5-38C7-B004-398FC386F1A2 == app LC_UUID.
+prepare_spike.py 29; signed ONCE, printed zsign command, NO -e;
+signed entitlements carry
+com.apple.developer.kernel.increased-memory-limit=true.
+Upload via upload_spike.py (BUILD=29): buildUpload
+6523a2a1-5f28-4788-98db-23180110a752, asset COMPLETE first try,
+zero errors/warnings. IPA SongSpike-29.ipa, 12,410,264 B,
+Payload-only, zero Symbols entries. Poll printed "no build
+record" with elapsed until VALID at 187s. Live ASC API:
+processingState VALID, version 29, expired false, expires
+2027-03-16, usesNonExemptEncryption false (finalize PATCH 409 =
+already set). Internal Testers assigned (204), build in the
+group's builds list (API-verified); André's tester state
+INSTALLED (API-verified). dSYM preserved (artifact29/ +
+stage29/). Symbols upload NOT attempted (90171; Transporter
+remains un-ordered). No money spent.
+
+ANDRÉ'S TEST: update to Build 29 in TestFlight on the iPhone 13
+(do NOT delete/reinstall — the update preserves the downloaded
+models; first launch reclaims ≈4.35 GB of retired folders and
+downloads the new int4 set: conditions + decoder + lite planner
+replacing the whole bundle + 1.7B planner). Then one full 60 s
+song and paste Copy diagnostics — kernel_peak_mb + mlx_peak_mb
+now ride the record, so the next death (if any) carries the
+exact peak. Fallback criterion stands: per-process-limit deaths
+with exact peaks >2.3 GB ⇒ 6 GB becomes the phone minimum.

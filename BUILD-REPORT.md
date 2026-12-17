@@ -4056,3 +4056,13 @@ prints the SHAs to pin. Unblock = André supplies an HF write
 token via a secure route (NOT chat); then pin SHAs, re-run
 TierMemoryTests, CI → prepare 29 → zsign → upload → ASC
 verify, in that order. No money spent.
+
+**CI verdict (2026-12-17):** run 49932791254 failed on exactly
+ONE error — proc_pid_rusage (libproc has no Swift module;
+SwiftPM has no bridging header) — everything else, including
+the whole split engine, type-checked. Fixed with POSIX
+getrusage(RUSAGE_SELF) ru_maxrss (same class of kernel-kept
+lifetime peak; kernel_peak_mb means exactly that value).
+Run 49934659712 on the fixed tree: SUCCESS, 20m51s. The code
+is compile-proven; the build remains UNSHIPPED solely on the
+HF hosting blocker above.

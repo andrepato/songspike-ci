@@ -4118,3 +4118,89 @@ song and paste Copy diagnostics — kernel_peak_mb + mlx_peak_mb
 now ride the record, so the next death (if any) carries the
 exact peak. Fallback criterion stands: per-process-limit deaths
 with exact peaks >2.3 GB ⇒ 6 GB becomes the phone minimum.
+
+## Build 30 — plan reconciliation: the persisted plan is pruned to the catalogue (2026-12-17), SHIPPED VALID
+
+André's Build 29 first launch wedged the Models download: the
+card sat at "Repairing: re-downloading silence_latent.safetensors,
+30% — 1.88 GB of 6.23 GB" with no bytes moving, forever. Full
+diagnosis: BUILD29-STUCK-DIAGNOSIS-2026-12-17.md. Root cause:
+Build 24 made the completeness VERDICT catalogue-relative but
+nothing reconciled the CONTENTS of the persisted plan. Build 29
+was the first catalogue change since: ModelCleanup deleted the
+retired whole-bundle + 1.7B planner folders (≈4.35 GB) while the
+plan still listed their 20 files as completed; the launch repair
+scan invalidated them and started a repair run whose advance and
+task creation iterate the CURRENT catalogue only — the new repos
+were not in the plan (skipped), TE/VAE were complete — so the run
+created zero tasks and idled in .downloading: watchdog blind
+(hasBegunFile false), failover needs a live task, Download tap a
+no-op while a run is active. The 2.4 MB/s on screen was a
+persisted December race result; space was never the problem (the
+reclaim landed, the gate passed, the header's 5.78 GB was true).
+
+THE FIX (all four parts from the diagnosis; full write-up in
+BUILD-30-PLAN-RECONCILIATION.md): (1) prune the persisted plan
+to the catalogue — pure ModelBundles.reconciledPlan, applied at
+downloader init (the load point, before restore/repairScan/
+snapshots) and at the top of buildPlan (every refresh); missing
+catalogue repos are never invented, only a plan build adds them.
+TE + VAE are catalogue repos — André's good 1.88 GB is kept.
+(2) Defence in depth: validateCompletedFiles iterates the
+tier's catalogue repos, never the plan's own list. (3) The
+silent-wedge hole is closed: advanceToNextFile's no-next-file +
+no-pending-validation + plan-doesn't-cover state is a named
+plan gap — ONE recovery refresh (recoverFromPlanGap), and if
+the gap survives it the run ends in the new
+ModelDownloaderError.planOutOfDate state; the watchdog carries
+the same verdict as a 60 s backstop reachable even when no file
+ever began. (4) The plan-state structs + the pure plan reads
+(reconciledPlan / nextIncompleteFile / planHasPendingValidation
+/ remainingBytes) moved to ModelBundles.swift (the Build 24
+extraction pattern); the downloader's locked helpers delegate,
+so TierMemoryTests pins the REAL shipped logic.
+
+TESTS (host, Linux Swift 6.2): TierMemoryTests 85 ALL PASS
+(42 + 43 new, on André's exact state with the real HF file
+lists: the Build 23–28 plan fixture sums to the screenshot's
+39 files / 6,232,962,752 B; reconciliation keeps TE + VAE at
+19 files / 1,882,161,951 B; the refreshed plan totals the real
+45 files / 5,666,038,546 B; remaining is exactly 3,783,876,595 B
+and passes the space gate at his 5.78 GB free; a simulated
+advance over the reconciled plan finds all 26 new files then
+classifies as finished; the int8 plan reconciles to itself);
+StorageCleanupTests 30, SnapshotPeakTests 20, DiagnosticsShare /
+FailureDiagnostics / GemmaCatalogue / InterruptionDiagnostics /
+SongParser / SourceRacing / TrustLogic ALL PASS; all 29 app
+Swift files parse-clean. Commits: songspike 1f11f33 (fix) +
+3f85420 (CI fix: the plan-gap check moved into a synchronous
+locked accessor — NSLock is unavailable from async contexts,
+the Build 7 lesson; CI 49997452305's only errors), CI mirror
+48bbff2 + 6141ea1. CI 49999049411 SUCCESS. Artifact verified:
+Cmlx default.metallib exactly 2,388,216 B, binary carries the
+new planOutOfDate message, dSYM UUID
+FE86E916-7CF2-3050-9CF5-B897F507476C == app LC_UUID.
+prepare_spike.py 30; signed ONCE, printed zsign command, NO -e.
+Upload via upload_spike.py (BUILD=30): buildUpload
+8b9a89ec-55cd-420c-b97d-270a88c2c7b8, asset COMPLETE first try,
+zero errors/warnings. IPA SongSpike-30.ipa, 12,413,329 B,
+Payload-only, zero Symbols entries. Poll printed "no build
+record" with elapsed until VALID at 124s. Live ASC API:
+processingState VALID, version 30, expired false, expires
+2027-03-17, usesNonExemptEncryption false (finalize PATCH 409 =
+already set). Internal Testers assigned (204), build in the
+group's builds list (API-verified); André's tester state
+INSTALLED (API-verified). dSYM preserved (artifact30/ +
+stage30/). Symbols upload NOT attempted (90171; Transporter
+remains un-ordered). No money spent.
+
+ANDRÉ'S TEST: update to Build 30 in TestFlight on the iPhone 13
+(do NOT delete/reinstall). First launch prunes the plan: Models
+should show the real catalogue — about 5.67 GB total, 19 of 45
+files already complete (his TE + VAE), no "Repairing:
+silence_latent" headline, no phantom space message. Tap Download
+if no run starts on its own: the remaining ≈3.78 GB (conditions
++ decoder + lite planner) downloads with live speed and can
+finish — then the Build 29 verdict run (one full 60 s song) is
+finally reachable. The iPad is behaviourally unchanged (its int8
+plan already matched its catalogue).

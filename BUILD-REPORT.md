@@ -4254,3 +4254,59 @@ nominal start → one 60 s run → paste diagnostics. Completion =
 the PASS criterion met; a decode death now leaves the footprint
 curve inside the fatal window (spike = memory transient; flat =
 thermal/pressure kill).
+
+---
+
+BUILD 32 — SHIPPED VALID 2026-12-18 (build 04aba343-2f0d-480f-afa9-9fa82fdcb988)
+
+Gemma stop-guard — the ONLY delta from Build 31. Full note:
+GEMMA-STOP-GUARD-2026-12-18.md. Root cause: Gemma 3 ends its
+turn with <end_of_turn> (106) but the bundle's tokenizer stops
+only on <eos> (1) and ships no generation_config.json, so every
+writing stage ran to the 900-token cap generating junk (567
+markers in the 2026-12-17 Build 30 paste) — wasted full-load
+GPU heat before the engine phase. Shipped on André's standing
+instruction (2026-12-18 08:29: "Ship it as Build 32 after my
+Build 31 run") once his Build 31 run completed (first full song
+on the iPhone), so the thermal-pacing verdict stayed
+unconfounded. Fix: WritingStopGuard (SongParser.swift) truncates
+at the earliest of <end_of_turn>/<start_of_turn>/<eos>;
+SongParser.parse truncates first; GemmaSongwriter's stream loop
+checks the ACCUMULATED text per chunk and breaks (breaking
+cancels the generation task in ChatSession). Deliberately NO
+catalogue change (no generation_config.json — stale-state risk
+on existing installs).
+
+CODE: songspike commit 2931d39 (pushed before building), CI
+mirror d610fdf — exactly the 3 prepared files, +104/−0, verified
+byte-identical across both trees. No pacing, catalogue, or tier
+changes.
+
+TESTS (host, Linux swiftc): SongParserTests 189 ALL PASS incl.
+the 10 new guard checks (G1–G8); full regression ALL PASS —
+TierMemory 85, ThermalPacing 56, TrustLogic 101,
+SnapshotPeak 29, StorageCleanup 30, SourceRacing 59,
+InterruptionDiagnostics 31, DiagnosticsShare 28,
+FailureDiagnostics 19, GemmaCatalogue 17 (644 checks total).
+
+CI: macOS run 50249502121 (songspike-ci) SUCCESS in ~18 min.
+Artifact: metallib 2,388,216 B; dSYM UUID
+05AE1E0C-4CE2-398A-A9DE-607C61B47B8D == app LC_UUID;
+WritingStopGuard symbols present in the dSYM (the caseless enum
+emits no type-name string in the stripped binary — expected).
+
+IPA: SongSpike-32.ipa, 12,439,155 B, Payload-only (zero Symbols
+entries), signed once (zsign, no -e; CFBundleVersion 32;
+increased-memory-limit verified in the signed profile).
+UPLOAD: buildUpload 04aba343, file 35e9ec25 — COMPLETE first
+try, zero errors/warnings. VALID at 127 s of polling (expires
+2027-03-18, minOs 26.0). FINALIZE: compliance PATCH 409 (already
+set, expected); Internal Testers assignment 204 first try (no
+beta-record lag this time); build in the group's builds list;
+buildBetaDetail internalBuildState IN_BETA_TESTING; tester
+andre.pato@gmail.com INSTALLED.
+
+EXPECTED EFFECT: the writing stage now ends at the song's real
+end (~200–350 tokens instead of 900), diagnostics "What the
+model wrote" shows the clean song only, and the phone reaches
+the engine phase cooler.

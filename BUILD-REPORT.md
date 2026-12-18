@@ -4204,3 +4204,53 @@ if no run starts on its own: the remaining ≈3.78 GB (conditions
 finish — then the Build 29 verdict run (one full 60 s song) is
 finally reachable. The iPad is behaviourally unchanged (its int8
 plan already matched its catalogue).
+
+---
+
+BUILD 31 — SHIPPED VALID 2026-12-17 (build 241bd164-b5e8-4a6b-bf02-51a3c57e9c37)
+
+Thermal pacing + smaller decode windows + decode instrumentation
+— treatment + measurement for the Build 30 iPhone 13 decode death
+(199 s at serious→serious, footprint at last write 1,060 MB of a
+≈2,462 MB limit). Full note: BUILD-31-THERMAL-PACING.md.
+
+CODE: commit a68a337 (pushed before building). ThermalPacer at
+the engine checkpoint: pace only at ≥.serious (2 s serious /
+5 s critical, ≥4 s work between, 0.25 s slices honouring stop);
+never cancels, never an interruption; below .serious zero added
+delay. Decode windows 192/64 → 128/32 (the 192 was an upstream
+clamp, not a bound; VAE receptive field ≈17.7 frames total,
+≈9–10 one-sided, so 32 overlap keeps ≥3× margin; core stride
+unchanged at 64). DecodeCurveRecorder: 200 ms footprint ring
+(256) + per-window peaks, written into the in-progress snapshot
+at every window boundary and into the run record
+(decode_peak_mb / decode_window_peaks / thermal_paced_s /
+thermal_timeline appended). Step audit (no change): 8 denoise
+steps = the turbo design point.
+
+TESTS (host): ThermalPacingTests 56 + SnapshotPeakTests 29 ALL
+PASS; TierMemory 85, StorageCleanup 30, TrustLogic,
+InterruptionDiagnostics, GemmaCatalogue, FailureDiagnostics,
+DiagnosticsShare, SongParser, SourceRacing ALL PASS.
+
+CI: macOS run 50179732017 (songspike-ci) SUCCESS (queued ~35 min
+on runner capacity first). Artifact: metallib 2,388,216 B;
+dSYM UUID AA01312D-C300-34FA-8124-F44E342B5DEA == app LC_UUID.
+
+IPA: SongSpike-31.ipa, 12,436,259 B, Payload-only, signed once
+(zsign, no -e; increased-memory-limit verified in the signed
+profile). UPLOAD: buildUpload 241bd164, file 6fc4fd54 —
+COMPLETE first try, zero errors. VALID (expires 2027-03-17,
+minOs 26.0). FINALIZE: compliance 409 (already set, expected);
+the Internal Testers assignment 404'd ~50 min post-VALID while
+the build's beta record lagged (buildBetaDetail reached
+READY_FOR_BETA_TESTING late), then 204 — build in Internal
+Testers, internalBuildState IN_BETA_TESTING, André INSTALLED.
+Lesson: poll buildBetaDetail before treating an assignment 404
+as a failure.
+
+NEXT (André): update (not reinstall) → let the phone cool to a
+nominal start → one 60 s run → paste diagnostics. Completion =
+the PASS criterion met; a decode death now leaves the footprint
+curve inside the fatal window (spike = memory transient; flat =
+thermal/pressure kill).

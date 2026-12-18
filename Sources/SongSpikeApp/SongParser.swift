@@ -46,9 +46,59 @@ struct WrittenSong: Sendable, Equatable {
 /// with no findable title or too little lyric text: genuinely
 /// empty or song-free output fails, with the raw text preserved
 /// by the caller as the evidence.
+/// End-of-turn stop guard for the writing tier.
+///
+/// Gemma 3's chat template ends the model's turn with
+/// `<end_of_turn>` (token 106), but the tokenizer registers only
+/// `<eos>` (token 1) as its default stop, and the downloaded
+/// bundle carries no generation_config.json to add 106 — so
+/// nothing in the stack stops generation at the end of the
+/// song. Observed 2026-12-17 (Build 30 diagnostics): after
+/// "[Outro]" the model emitted `<end_of_turn>` and then junk
+/// tokens and hundreds of further `<end_of_turn>`s until the
+/// 900-token cap. That tail is not just cosmetic — it is
+/// minutes of full-load GPU work heating the phone before the
+/// engine phase even starts.
+///
+/// The songwriter checks the accumulated stream against these
+/// markers after every chunk and breaks out (breaking cancels
+/// the generation task in mlx-swift-lm's ChatSession), and the
+/// parser truncates at the same markers as a second line of
+/// defence. Checking the ACCUMULATED text, not the chunk, means
+/// a marker split across chunk boundaries is still caught the
+/// moment it completes. Deliberately NOT fixed by adding
+/// generation_config.json to the download catalogue: that is a
+/// catalogue change on existing installs for a problem a
+/// stream guard solves with no download-state risk.
+enum WritingStopGuard {
+
+    /// Turn-boundary markers that can never legitimately appear
+    /// inside a song. Earliest occurrence wins.
+    static let markers = ["<end_of_turn>", "<start_of_turn>", "<eos>"]
+
+    /// The text up to the first stop marker, and whether one
+    /// was found. No marker: the input, unchanged.
+    static func truncated(_ text: String) -> (text: String, stopped: Bool) {
+        var cut: String.Index?
+        for marker in markers {
+            if let range = text.range(of: marker),
+               cut == nil || range.lowerBound < cut! {
+                cut = range.lowerBound
+            }
+        }
+        guard let cut else { return (text, false) }
+        return (String(text[..<cut]), true)
+    }
+}
+
 enum SongParser {
 
     static func parse(_ raw: String, fallbackCaption: String? = nil) -> WrittenSong? {
+        // Anything from the first turn-boundary marker on is
+        // post-song garbage (see WritingStopGuard) — it must
+        // never reach the lyrics, even if the stream guard was
+        // bypassed.
+        let raw = WritingStopGuard.truncated(raw).text
         if let strict = parseStrict(raw) { return strict }
         return salvage(raw, fallbackCaption: fallbackCaption)
     }

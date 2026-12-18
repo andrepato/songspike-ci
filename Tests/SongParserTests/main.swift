@@ -351,6 +351,48 @@ check("salvage S7: title + labels but no lyrics fails",
       SongParser.parse("TITLE: Nothing\nSTYLE: \(fallbackTags)\nLYRICS:\n",
                        fallbackCaption: fallbackTags) == nil)
 
+// G. WritingStopGuard — the 2026-12-17 Build 30 tail: a good
+// song, then <end_of_turn> and junk to the token cap, because
+// the bundle has no stop token for token 106.
+let cleanSong = canonical + "\n[Outro]\n"
+let tailed = cleanSong
+    + "<end_of_turn>alleluia.<end_of_turn>people.<end_of_turn>"
+    + String(repeating: "<end_of_turn>", count: 50)
+let guardedTail = WritingStopGuard.truncated(tailed)
+check("guard G1: end_of_turn tail cut", guardedTail.stopped)
+check("guard G1: text before marker kept exact",
+      guardedTail.text == cleanSong)
+check("guard G2: no marker = unchanged, not stopped",
+      WritingStopGuard.truncated(cleanSong).text == cleanSong
+      && !WritingStopGuard.truncated(cleanSong).stopped)
+check("guard G3: start_of_turn also stops",
+      WritingStopGuard.truncated("abc<start_of_turn>user\njunk").text == "abc")
+check("guard G4: eos also stops",
+      WritingStopGuard.truncated("abc<eos>junk").text == "abc")
+check("guard G5: earliest marker wins",
+      WritingStopGuard.truncated("a<eos>b<end_of_turn>c").text == "a")
+check("guard G6: marker at position zero = empty",
+      WritingStopGuard.truncated("<end_of_turn>junk").text == "")
+// A marker split across stream chunks is caught once the
+// accumulated text completes it (the songwriter checks the
+// accumulated text, never the chunk alone).
+var accumulated = cleanSong + "<end_of_"
+check("guard G7: partial marker does not stop early",
+      !WritingStopGuard.truncated(accumulated).stopped)
+accumulated += "turn>junk"
+check("guard G7: completed split marker stops",
+      WritingStopGuard.truncated(accumulated).text == cleanSong)
+// The parser itself never lets the tail into the lyrics, even
+// if raw tailed text reaches it directly.
+if let song = SongParser.parse(tailed) {
+    check("guard G8: tailed output parses to the clean song",
+          song.title == "Storm Daughter"
+          && !song.lyrics.contains("end_of_turn")
+          && !song.lyrics.contains("alleluia"))
+} else {
+    check("guard G8: tailed output parses", false)
+}
+
 if failures > 0 {
     print("\(failures) FAILURE(S)")
     exit(1)

@@ -513,6 +513,18 @@ final class GemmaSongwriter: @unchecked Sendable {
                     text += chunk
                     chunks += 1
                     if chunks % 20 == 0 { samplePeak() }
+                    // End-of-turn guard (see WritingStopGuard):
+                    // the bundle has no stop token for Gemma's
+                    // <end_of_turn>, so without this the model
+                    // generates junk to the 900-token cap,
+                    // heating the phone before the engine runs.
+                    // Breaking the stream cancels the generation
+                    // task (ChatSession onTermination).
+                    let guarded = WritingStopGuard.truncated(text)
+                    if guarded.stopped {
+                        text = guarded.text
+                        break
+                    }
                 }
                 try errorBox.check()
                 return text
